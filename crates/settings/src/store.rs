@@ -198,12 +198,11 @@ impl AppSettings {
     pub fn apply_document_json(bytes: &[u8], cx: &mut App) -> serde_json::Result<()> {
         let mut values: StoredSettings = serde_json::from_slice(bytes)?;
         values.tab_session = cx.global::<Self>().values.tab_session.clone();
-        values.automatic_backups_enabled =
-            cx.global::<Self>().values.automatic_backups_enabled;
+        values.automatic_backups_enabled = cx.global::<Self>().values.automatic_backups_enabled;
         values.automatic_backup_interval_days =
             cx.global::<Self>().values.automatic_backup_interval_days;
-        values.automatic_backup_retention =
-            cx.global::<Self>().values.automatic_backup_retention;
+
+        values.automatic_backup_retention = cx.global::<Self>().values.automatic_backup_retention;
         values.normalize();
 
         let write = {
@@ -224,12 +223,11 @@ impl AppSettings {
     pub fn import_json(bytes: &[u8], cx: &mut App) -> serde_json::Result<()> {
         let mut values: StoredSettings = serde_json::from_slice(bytes)?;
         values.tab_session = TabSession::default();
-        values.automatic_backups_enabled =
-            cx.global::<Self>().values.automatic_backups_enabled;
+        values.automatic_backups_enabled = cx.global::<Self>().values.automatic_backups_enabled;
         values.automatic_backup_interval_days =
             cx.global::<Self>().values.automatic_backup_interval_days;
-        values.automatic_backup_retention =
-            cx.global::<Self>().values.automatic_backup_retention;
+
+        values.automatic_backup_retention = cx.global::<Self>().values.automatic_backup_retention;
         values.normalize();
 
         let write = {

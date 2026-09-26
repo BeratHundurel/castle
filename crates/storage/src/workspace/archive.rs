@@ -486,9 +486,10 @@ pub async fn create_automatic_workspace_backup_if_due(
     let backups = list_automatic_workspace_backups(data_dir)?;
     let created_at = now_ts();
     let interval_seconds = i64::from(interval_days.max(1)).saturating_mul(SECONDS_PER_DAY);
-    if backups.first().is_some_and(|backup| {
-        created_at.saturating_sub(backup.created_at) < interval_seconds
-    }) {
+    if backups
+        .first()
+        .is_some_and(|backup| created_at.saturating_sub(backup.created_at) < interval_seconds)
+    {
         return Ok(None);
     }
 
@@ -531,7 +532,8 @@ pub fn list_automatic_workspace_backups(data_dir: &Path) -> Result<Vec<Automatic
 
     let mut backups = Vec::new();
     for entry in directory {
-        let entry = entry.with_context(|| format!("could not read {}", backup_directory.display()))?;
+        let entry =
+            entry.with_context(|| format!("could not read {}", backup_directory.display()))?;
         if !entry
             .file_type()
             .with_context(|| format!("could not inspect {}", entry.path().display()))?

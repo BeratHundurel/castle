@@ -998,21 +998,18 @@ fn workspace_archive_item(settings: Entity<SettingsView>) -> SettingItem {
 fn automatic_backups_setting(settings: Entity<SettingsView>) -> SettingItem {
     SettingItem::new(
         "Automatic local backups",
-        SettingField::switch(
-            AppSettings::automatic_backups_enabled,
-            {
-                let settings = settings.clone();
-                move |enabled, cx| {
-                    AppSettings::set_automatic_backups_enabled(enabled, cx);
-                    let update = settings
-                        .read(cx)
-                        .integration
-                        .set_automatic_backups_enabled
-                        .clone();
-                    update(enabled, cx);
-                }
-            },
-        )
+        SettingField::switch(AppSettings::automatic_backups_enabled, {
+            let settings = settings.clone();
+            move |enabled, cx| {
+                AppSettings::set_automatic_backups_enabled(enabled, cx);
+                let update = settings
+                    .read(cx)
+                    .integration
+                    .set_automatic_backups_enabled
+                    .clone();
+                update(enabled, cx);
+            }
+        })
         .default_value(false),
     )
     .description("Save local workspace snapshots while Castle is running. Off by default.")

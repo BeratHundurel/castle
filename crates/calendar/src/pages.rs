@@ -541,7 +541,12 @@ impl CalendarWorkspace {
                 .map(|reminder| self.render_calendar_reminder_details(Some(reminder), cx))
         } else if self.state.new_reminder_date.is_some() {
             Some(self.render_calendar_reminder_details(None, cx))
-        } else { self.state.selected_date.map(|date| self.render_calendar_day_agenda(date, cx)) };
+        } else {
+            self.state
+                .selected_date
+                .map(|date| self.render_calendar_day_agenda(date, cx))
+        };
+
         div()
             .debug_selector(|| "calendar-sidebar-scroll-owner".into())
             .h_full()
