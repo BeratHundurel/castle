@@ -8,8 +8,8 @@ Results, raw command logs, executable sizes, and host/toolchain metadata are wri
 under target/performance-measurements by default, so generated evidence is not tracked.
 
 Peak memory is the peak working set reported for the root Cargo process. Cargo launches
-compiler and test child processes, so this value is useful for comparing Cargo overhead
-but must not be presented as peak memory for the complete process tree.
+the nextest runner, compiler, and test child processes, so this is runner overhead only
+and must not be presented as peak memory for the complete process tree.
 
 .PARAMETER Lane
 One or more lanes to measure: app, board, document_editor, settings,
@@ -64,12 +64,22 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-if ($Help) {
+if ($Help)
+{
     Get-Help $PSCommandPath -Detailed
     exit 0
 }
 
-function Invoke-CapturedProcess {
+foreach ($tool in @("cargo", "cargo-nextest"))
+{
+    if ($null -eq (Get-Command $tool -ErrorAction SilentlyContinue))
+    {
+        throw "Required tool '$tool' was not found on PATH. See AGENTS.md for installation instructions."
+    }
+}
+
+function Invoke-CapturedProcess
+{
     param(
         [Parameter(Mandatory)]
         [string] $FilePath,
@@ -89,21 +99,24 @@ function Invoke-CapturedProcess {
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
     $startInfo.Environment["CARGO_TERM_COLOR"] = "never"
-    foreach ($argument in $Arguments) {
+    foreach ($argument in $Arguments)
+    {
         $startInfo.ArgumentList.Add($argument)
     }
 
     $process = [System.Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-    if (-not $process.Start()) {
+    if (-not $process.Start())
+    {
         throw "Failed to start $FilePath."
     }
 
     $standardOutput = $process.StandardOutput.ReadToEndAsync()
     $standardError = $process.StandardError.ReadToEndAsync()
     $peakWorkingSetBytes = 0L
-    while (-not $process.WaitForExit(25)) {
+    while (-not $process.WaitForExit(25))
+    {
         $process.Refresh()
         $peakWorkingSetBytes = [Math]::Max($peakWorkingSetBytes, $process.PeakWorkingSet64)
     }
@@ -120,7 +133,8 @@ function Invoke-CapturedProcess {
     }
 }
 
-function Invoke-TextCommand {
+function Invoke-TextCommand
+{
     param(
         [Parameter(Mandatory)]
         [string] $FilePath,
@@ -133,13 +147,15 @@ function Invoke-TextCommand {
     )
 
     $result = Invoke-CapturedProcess -FilePath $FilePath -Arguments $Arguments -WorkingDirectory $WorkingDirectory
-    if ($result.exit_code -ne 0) {
+    if ($result.exit_code -ne 0)
+    {
         throw "Command failed: $FilePath $($Arguments -join ' ')`n$($result.stderr)"
     }
     return $result.stdout.Trim()
 }
 
-function Get-Percentile {
+function Get-Percentile
+{
     param(
         [Parameter(Mandatory)]
         [double[]] $Values,
@@ -150,14 +166,16 @@ function Get-Percentile {
     )
 
     $sorted = @($Values | Sort-Object)
-    if ($sorted.Count -eq 1) {
+    if ($sorted.Count -eq 1)
+    {
         return $sorted[0]
     }
 
     $position = ($sorted.Count - 1) * $Percentile
     $lowerIndex = [Math]::Floor($position)
     $upperIndex = [Math]::Ceiling($position)
-    if ($lowerIndex -eq $upperIndex) {
+    if ($lowerIndex -eq $upperIndex)
+    {
         return $sorted[$lowerIndex]
     }
 
@@ -165,37 +183,42 @@ function Get-Percentile {
     return $sorted[$lowerIndex] + (($sorted[$upperIndex] - $sorted[$lowerIndex]) * $weight)
 }
 
-function Get-TestExecutables {
+function Get-TestExecutables
+{
     param(
         [Parameter(Mandatory)]
-        [string] $CargoOutput
+        [string[]] $SelectionArguments,
+
+        [Parameter(Mandatory)]
+        [string] $WorkingDirectory
     )
 
+    $arguments = @("nextest", "list", "--list-type", "binaries-only", "--message-format", "json") + $SelectionArguments
+    $result = Invoke-CapturedProcess -FilePath "cargo" -Arguments $arguments -WorkingDirectory $WorkingDirectory
+    if ($result.exit_code -ne 0)
+    {
+        throw "Failed to list test executables with cargo nextest.`n$($result.stdout)`n$($result.stderr)"
+    }
+
+    $summary = $result.stdout | ConvertFrom-Json
+    $binaries = $summary.'rust-binaries'
     $paths = [System.Collections.Generic.HashSet[string]]::new(
         [System.StringComparer]::OrdinalIgnoreCase
     )
-    foreach ($line in $CargoOutput -split "`r?`n") {
-        if (-not $line.StartsWith("{")) {
-            continue
-        }
-        try {
-            $message = $line | ConvertFrom-Json
-        }
-        catch {
-            continue
-        }
-        if (
-            $message.reason -eq "compiler-artifact" -and
-            $message.profile.test -eq $true -and
-            -not [string]::IsNullOrWhiteSpace($message.executable)
-        ) {
-            [void] $paths.Add([string] $message.executable)
+    foreach ($binary in $binaries.PSObject.Properties)
+    {
+        $binaryPath = [string] $binary.Value.'binary-path'
+        if (-not [string]::IsNullOrWhiteSpace($binaryPath))
+        {
+            [void] $paths.Add($binaryPath)
         }
     }
 
     return @(
-        foreach ($path in $paths) {
-            if (Test-Path -LiteralPath $path -PathType Leaf) {
+        foreach ($path in $paths)
+        {
+            if (Test-Path -LiteralPath $path -PathType Leaf)
+            {
                 $file = Get-Item -LiteralPath $path
                 [ordered]@{
                     path = $file.FullName
@@ -208,17 +231,19 @@ function Get-TestExecutables {
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $targetRoot = (Join-Path $repoRoot "target")
-if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
+if ([string]::IsNullOrWhiteSpace($OutputRoot))
+{
     $OutputRoot = Join-Path $targetRoot "performance-measurements"
-}
-elseif (-not [System.IO.Path]::IsPathRooted($OutputRoot)) {
+} elseif (-not [System.IO.Path]::IsPathRooted($OutputRoot))
+{
     $OutputRoot = Join-Path $repoRoot $OutputRoot
 }
 
 $resolvedOutputRoot = [System.IO.Path]::GetFullPath($OutputRoot)
 $resolvedTargetRoot = [System.IO.Path]::GetFullPath($targetRoot)
 $targetPrefix = $resolvedTargetRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
-if (-not $resolvedOutputRoot.StartsWith($targetPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+if (-not $resolvedOutputRoot.StartsWith($targetPrefix, [System.StringComparison]::OrdinalIgnoreCase))
+{
     throw "OutputRoot must be inside $resolvedTargetRoot so generated measurements remain untracked."
 }
 
@@ -227,12 +252,30 @@ $resultDirectory = Join-Path $resolvedOutputRoot "$timestamp-$Label"
 New-Item -ItemType Directory -Path $resultDirectory -Force | Out-Null
 
 $laneDefinitions = [ordered]@{
-    app = @("test", "-p", "app", "--lib", "--message-format=json")
-    board = @("test", "-p", "board", "--lib", "--message-format=json")
-    document_editor = @("test", "-p", "document_editor", "--lib", "--message-format=json")
-    settings = @("test", "-p", "settings", "--lib", "--message-format=json")
-    storage = @("test", "-p", "storage", "--lib", "--message-format=json")
-    workspace = @("test", "--workspace", "--all-targets", "--message-format=json")
+    app = @{
+        selection = @("--package", "app", "--lib")
+        run = @("nextest", "run", "--package", "app", "--lib", "--no-fail-fast")
+    }
+    board = @{
+        selection = @("--package", "board", "--lib")
+        run = @("nextest", "run", "--package", "board", "--lib", "--no-fail-fast")
+    }
+    document_editor = @{
+        selection = @("--package", "document_editor", "--lib")
+        run = @("nextest", "run", "--package", "document_editor", "--lib", "--no-fail-fast")
+    }
+    settings = @{
+        selection = @("--package", "settings", "--lib")
+        run = @("nextest", "run", "--package", "settings", "--lib", "--no-fail-fast")
+    }
+    storage = @{
+        selection = @("--package", "storage", "--lib")
+        run = @("nextest", "run", "--package", "storage", "--lib", "--no-fail-fast")
+    }
+    workspace = @{
+        selection = @("--workspace", "--all-targets")
+        run = @("nextest", "run", "--workspace", "--all-targets", "--no-fail-fast")
+    }
 }
 
 $gitStatus = Invoke-TextCommand -FilePath "git" -Arguments @("status", "--short") -WorkingDirectory $repoRoot
@@ -251,36 +294,40 @@ $metadata = [ordered]@{
     logical_processor_count = [Environment]::ProcessorCount
     warmup_runs = $Warmup
     measured_runs = $Repetitions
-    memory_metric = "Root Cargo process PeakWorkingSet64; excludes compiler and test child processes."
+    memory_metric = "Root Cargo process PeakWorkingSet64; excludes nextest, compiler, and test child processes."
 }
 
 $laneResults = @()
-foreach ($laneName in $Lane) {
-    $arguments = $laneDefinitions[$laneName]
+foreach ($laneName in $Lane)
+{
+    $laneDefinition = $laneDefinitions[$laneName]
+    $selectionArguments = $laneDefinition.selection
+    $arguments = $laneDefinition.run
     Write-Host "Warming $laneName ($Warmup run(s))..."
-    for ($index = 1; $index -le $Warmup; $index++) {
+    for ($index = 1; $index -le $Warmup; $index++)
+    {
         $warmupResult = Invoke-CapturedProcess -FilePath "cargo" -Arguments $arguments -WorkingDirectory $repoRoot
-        if ($warmupResult.exit_code -ne 0) {
-            throw "Warm-up failed for $laneName.`n$($warmupResult.stderr)"
+        if ($warmupResult.exit_code -ne 0)
+        {
+            throw "Warm-up failed for $laneName.`n$($warmupResult.stdout)`n$($warmupResult.stderr)"
         }
     }
 
     $runs = @()
     $executablesByPath = [ordered]@{}
-    for ($index = 1; $index -le $Repetitions; $index++) {
+    for ($index = 1; $index -le $Repetitions; $index++)
+    {
         Write-Host "Measuring $laneName ($index/$Repetitions)..."
         $run = Invoke-CapturedProcess -FilePath "cargo" -Arguments $arguments -WorkingDirectory $repoRoot
         $stdoutPath = Join-Path $resultDirectory "$laneName-run-$index.stdout.log"
         $stderrPath = Join-Path $resultDirectory "$laneName-run-$index.stderr.log"
         Set-Content -LiteralPath $stdoutPath -Value $run.stdout -Encoding utf8NoBOM
         Set-Content -LiteralPath $stderrPath -Value $run.stderr -Encoding utf8NoBOM
-        if ($run.exit_code -ne 0) {
-            throw "Measured run failed for $laneName. See $stdoutPath and $stderrPath."
+        if ($run.exit_code -ne 0)
+        {
+            throw "Measured run failed for $laneName.`n$($run.stdout)`n$($run.stderr)`nSaved logs: $stdoutPath and $stderrPath."
         }
 
-        foreach ($executable in (Get-TestExecutables -CargoOutput $run.stdout)) {
-            $executablesByPath[$executable.path] = $executable
-        }
         $runs += [ordered]@{
             repetition = $index
             elapsed_seconds = $run.elapsed_seconds
@@ -290,11 +337,17 @@ foreach ($laneName in $Lane) {
         }
     }
 
+    foreach ($executable in (Get-TestExecutables -SelectionArguments $selectionArguments -WorkingDirectory $repoRoot))
+    {
+        $executablesByPath[$executable.path] = $executable
+    }
+
     [double[]] $elapsed = @($runs | ForEach-Object { $_.elapsed_seconds })
     [double[]] $rootPeakMemory = @($runs | ForEach-Object { $_.root_process_peak_working_set_bytes })
     $executables = @($executablesByPath.Values)
     $executableTotalBytes = 0L
-    foreach ($executable in $executables) {
+    foreach ($executable in $executables)
+    {
         $executableTotalBytes += [long] $executable["size_bytes"]
     }
     $laneResults += [ordered]@{
@@ -323,7 +376,8 @@ $result = [ordered]@{
 $resultPath = Join-Path $resultDirectory "result.json"
 $result | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $resultPath -Encoding utf8NoBOM
 
-$summaryRows = foreach ($laneResult in $laneResults) {
+$summaryRows = foreach ($laneResult in $laneResults)
+{
     [pscustomobject]@{
         label = $Label
         lane = $laneResult.name
@@ -338,28 +392,37 @@ $summaryRows = foreach ($laneResult in $laneResults) {
 }
 $summaryRows | Export-Csv -LiteralPath (Join-Path $resultDirectory "summary.csv") -NoTypeInformation -Encoding utf8
 
-if (-not [string]::IsNullOrWhiteSpace($BaselineResult)) {
-    $baselinePath = if ([System.IO.Path]::IsPathRooted($BaselineResult)) {
+if (-not [string]::IsNullOrWhiteSpace($BaselineResult))
+{
+    $baselinePath = if ([System.IO.Path]::IsPathRooted($BaselineResult))
+    {
         $BaselineResult
-    }
-    else {
+    } else
+    {
         Join-Path $repoRoot $BaselineResult
     }
     $baseline = Get-Content -LiteralPath $baselinePath -Raw | ConvertFrom-Json
-    $comparisons = foreach ($laneResult in $laneResults) {
+    $comparisons = foreach ($laneResult in $laneResults)
+    {
         $baselineLane = @($baseline.lanes | Where-Object { $_.name -eq $laneResult.name })
-        if ($baselineLane.Count -ne 1) {
+        if ($baselineLane.Count -ne 1)
+        {
             continue
         }
         $before = [double] $baselineLane[0].summary.elapsed_seconds_median
         $after = [double] $laneResult.summary.elapsed_seconds_median
-        $percentChange = if ($before -eq 0.0) { $null } else { (($after - $before) / $before) * 100.0 }
+        $percentChange = if ($before -eq 0.0)
+        { $null
+        } else
+        { (($after - $before) / $before) * 100.0
+        }
         $baselineExecutableBytes = [double] $baselineLane[0].summary.test_executable_total_bytes
         $currentExecutableBytes = [double] $laneResult.summary.test_executable_total_bytes
-        $executablePercentChange = if ($baselineExecutableBytes -eq 0.0) {
+        $executablePercentChange = if ($baselineExecutableBytes -eq 0.0)
+        {
             $null
-        }
-        else {
+        } else
+        {
             (($currentExecutableBytes - $baselineExecutableBytes) / $baselineExecutableBytes) * 100.0
         }
         [pscustomobject]@{
@@ -368,13 +431,18 @@ if (-not [string]::IsNullOrWhiteSpace($BaselineResult)) {
             current_label = $Label
             baseline_elapsed_seconds_median = $before
             current_elapsed_seconds_median = $after
-            elapsed_percent_change = if ($null -eq $percentChange) { $null } else { [Math]::Round($percentChange, 3) }
+            elapsed_percent_change = if ($null -eq $percentChange)
+            { $null
+            } else
+            { [Math]::Round($percentChange, 3)
+            }
             baseline_test_executable_total_bytes = [long] $baselineExecutableBytes
             current_test_executable_total_bytes = [long] $currentExecutableBytes
-            test_executable_size_percent_change = if ($null -eq $executablePercentChange) {
+            test_executable_size_percent_change = if ($null -eq $executablePercentChange)
+            {
                 $null
-            }
-            else {
+            } else
+            {
                 [Math]::Round($executablePercentChange, 3)
             }
         }

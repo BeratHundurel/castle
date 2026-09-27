@@ -19,7 +19,8 @@ $started = $false
 $process = $null
 $stderrTask = $null
 
-function Send-JsonMessage {
+function Send-JsonMessage
+{
     param(
         [Parameter(Mandatory)]
         [System.Diagnostics.Process]$Process,
@@ -32,7 +33,8 @@ function Send-JsonMessage {
     $Process.StandardInput.Flush()
 }
 
-function Receive-JsonResponse {
+function Receive-JsonResponse
+{
     param(
         [Parameter(Mandatory)]
         [System.Diagnostics.Process]$Process,
@@ -43,30 +45,36 @@ function Receive-JsonResponse {
     )
 
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
-    while ([DateTime]::UtcNow -lt $deadline) {
+    while ([DateTime]::UtcNow -lt $deadline)
+    {
         $remaining = [Math]::Max(1, [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds)
         $readTask = $Process.StandardOutput.ReadLineAsync()
-        if (-not $readTask.Wait($remaining)) {
+        if (-not $readTask.Wait($remaining))
+        {
             throw "Timed out waiting for MCP response id $ExpectedId."
         }
 
         $line = $readTask.Result
-        if ($null -eq $line) {
+        if ($null -eq $line)
+        {
             throw "MCP process closed stdout before response id $ExpectedId."
         }
-        if ([string]::IsNullOrWhiteSpace($line)) {
+        if ([string]::IsNullOrWhiteSpace($line))
+        {
             continue
         }
 
-        try {
+        try
+        {
             $response = $line | ConvertFrom-Json
-        }
-        catch {
+        } catch
+        {
             throw "MCP emitted non-JSON stdout: $line"
         }
 
         $idProperty = $response.PSObject.Properties["id"]
-        if ($null -ne $idProperty -and "$($idProperty.Value)" -eq "$ExpectedId") {
+        if ($null -ne $idProperty -and "$($idProperty.Value)" -eq "$ExpectedId")
+        {
             return $response
         }
     }
@@ -74,28 +82,34 @@ function Receive-JsonResponse {
     throw "Timed out waiting for MCP response id $ExpectedId."
 }
 
-function Stop-McpProcess {
+function Stop-McpProcess
+{
     param([System.Diagnostics.Process]$Process)
 
-    if ($null -eq $Process -or $Process.HasExited) {
+    if ($null -eq $Process -or $Process.HasExited)
+    {
         return
     }
     $Process.StandardInput.Close()
-    if (-not $Process.WaitForExit(3000)) {
+    if (-not $Process.WaitForExit(3000))
+    {
         $Process.Kill()
         $Process.WaitForExit(3000) | Out-Null
     }
 }
 
-try {
-    if ($Launcher -eq "Binary") {
-        if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) {
+try
+{
+    if ($Launcher -eq "Binary")
+    {
+        if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf))
+        {
             throw "Castle MCP binary was not found at '$binaryPath'. Run scripts\agent-bootstrap.ps1 first."
         }
         $executable = $binaryPath
         $arguments = "--database :memory:"
-    }
-    else {
+    } else
+    {
         $executable = "pwsh"
         $arguments = "-NoProfile -File scripts/launch-mcp.ps1 -Database :memory: -Profile $Profile"
     }
@@ -112,7 +126,8 @@ try {
 
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $startInfo
-    if (-not $process.Start()) {
+    if (-not $process.Start())
+    {
         throw "Could not start '$executable'."
     }
     $started = $true
@@ -132,10 +147,15 @@ try {
         }
     }
 
-    $initializeTimeout = if ($Launcher -eq "Configured") { $StartupTimeoutMilliseconds } else { $TimeoutMilliseconds }
+    $initializeTimeout = if ($Launcher -eq "Configured")
+    { $StartupTimeoutMilliseconds
+    } else
+    { $TimeoutMilliseconds
+    }
     $initializeResponse = Receive-JsonResponse -Process $process -ExpectedId 1 -TimeoutMilliseconds $initializeTimeout
     $initializeError = $initializeResponse.PSObject.Properties["error"]
-    if ($null -ne $initializeError) {
+    if ($null -ne $initializeError)
+    {
         throw "MCP initialize failed: $($initializeError.Value | ConvertTo-Json -Compress -Depth 10)"
     }
 
@@ -153,50 +173,60 @@ try {
 
     $toolsResponse = Receive-JsonResponse -Process $process -ExpectedId 2 -TimeoutMilliseconds $TimeoutMilliseconds
     $toolsError = $toolsResponse.PSObject.Properties["error"]
-    if ($null -ne $toolsError) {
+    if ($null -ne $toolsError)
+    {
         throw "MCP tools/list failed: $($toolsError.Value | ConvertTo-Json -Compress -Depth 10)"
     }
 
     $toolsResult = $toolsResponse.PSObject.Properties["result"]
-    if ($null -eq $toolsResult) {
+    if ($null -eq $toolsResult)
+    {
         throw "MCP tools/list returned no result."
     }
     $toolsProperty = $toolsResult.Value.PSObject.Properties["tools"]
-    if ($null -eq $toolsProperty) {
+    if ($null -eq $toolsProperty)
+    {
         throw "MCP tools/list result did not contain tools."
     }
     $tools = @($toolsProperty.Value)
-    if ($tools.Count -eq 0) {
+    if ($tools.Count -eq 0)
+    {
         throw "MCP tools/list returned no tools."
     }
-    if (-not ($tools.name -contains "list_projects")) {
+    if (-not ($tools.name -contains "list_projects"))
+    {
         throw "MCP tools/list did not contain the expected list_projects tool."
     }
 
     Write-Host ("MCP stdio smoke passed via {0}: {1} tools discovered." -f $Launcher, $tools.Count)
-}
-catch {
+} catch
+{
     $failure = $_
-    if ($started) {
+    if ($started)
+    {
         Stop-McpProcess -Process $process
     }
-    $stderr = if ($null -ne $stderrTask -and $stderrTask.IsCompleted) {
+    $stderr = if ($null -ne $stderrTask -and $stderrTask.IsCompleted)
+    {
         $stderrTask.GetAwaiter().GetResult().Trim()
-    }
-    else {
+    } else
+    {
         ""
     }
-    if ($stderr) {
+    if ($stderr)
+    {
         Write-Error "$failure`nMCP stderr:`n$stderr"
-    }
-    else {
+    } else
+    {
         Write-Error $failure
     }
     exit 1
-}
-finally {
-    if ($null -ne $process) {
-        if ($started) {
+} finally
+{
+    if ($null -ne $process)
+    {
+        if ($started)
+        {
             Stop-McpProcess -Process $process
         }
         $process.Dispose()

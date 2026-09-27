@@ -1,0 +1,8 @@
+nextest-version = { required = "0.9.146" }
+
+[profile.default]
+status-level = "fail"
+final-status-level = "fail"
+failure-output = "immediate"
+success-output = "never"
+fail-fast = false

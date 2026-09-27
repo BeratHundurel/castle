@@ -99,13 +99,18 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.146
+
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
           key: architecture
 
       - name: Validate crate boundaries
-        run: cargo test --locked --package storage --test architecture
+        run: cargo nextest run --locked --package storage --test architecture
 
   build:
     name: Windows ${{ matrix.arch }}
