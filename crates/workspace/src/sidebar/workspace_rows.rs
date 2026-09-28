@@ -183,6 +183,12 @@ impl SidebarView {
                     if result.skipped > 0 {
                         message.push_str(&format!(", {} skipped", result.skipped));
                     }
+                    if result.conflicts > 0 {
+                        message.push_str(&format!(
+                            ", {} file conflicts need review",
+                            result.conflicts
+                        ));
+                    }
                     window.push_notification(Notification::success(message), cx);
                 }
                 Ok(Err(err)) => window.push_notification(

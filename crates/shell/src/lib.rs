@@ -88,7 +88,7 @@ impl TrayReleaseState {
         let next = match save_state {
             SaveState::Saved => Self::Ready,
             SaveState::Dirty | SaveState::Saving => Self::Saving,
-            SaveState::Missing | SaveState::Error(_) => Self::NeedsAttention,
+            SaveState::Conflict | SaveState::Missing | SaveState::Error(_) => Self::NeedsAttention,
         };
         self.merge(next)
     }

@@ -368,17 +368,37 @@ pub async fn import_external_note(
     file_path: String,
     content: String,
 ) -> Result<WorkspaceItem, DbErr> {
-    let indexed_content = content.clone();
     let existing = Note::find()
         .filter(note::Column::FilePath.eq(file_path.clone()))
         .one(db)
         .await?;
 
     let note = if let Some(existing) = existing {
+        let (cached_content, external_file_base_content) =
+            if let Some(base_content) = existing.external_file_base_content.as_deref() {
+                let local_has_changes = existing.cached_content != base_content;
+                let external_has_changes = content != base_content;
+                let cached_content = if external_has_changes && !local_has_changes {
+                    content.clone()
+                } else {
+                    existing.cached_content.clone()
+                };
+                let external_file_base_content = if external_has_changes && !local_has_changes {
+                    Some(content.clone())
+                } else {
+                    Some(base_content.to_string())
+                };
+                (cached_content, external_file_base_content)
+            } else if content == existing.cached_content {
+                (existing.cached_content.clone(), Some(content.clone()))
+            } else {
+                (existing.cached_content.clone(), None)
+            };
         note::ActiveModel {
             id: Set(existing.id),
             file_path: Set(Some(file_path)),
-            cached_content: Set(content),
+            cached_content: Set(cached_content),
+            external_file_base_content: Set(external_file_base_content),
             file_missing_since: Set(None),
             updated_at: Set(now_ts()),
             ..Default::default()
@@ -392,7 +412,8 @@ pub async fn import_external_note(
             project_id: Set(None),
             file_path: Set(Some(file_path)),
             file_managed_by_app: Set(false),
-            cached_content: Set(content),
+            cached_content: Set(content.clone()),
+            external_file_base_content: Set(Some(content)),
             file_missing_since: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
@@ -401,7 +422,7 @@ pub async fn import_external_note(
         .insert(db)
         .await?
     };
-    crate::note::links::index_note_links(db, note.id, &indexed_content, note.updated_at)
+    crate::note::links::index_note_links(db, note.id, &note.cached_content, note.updated_at)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
 

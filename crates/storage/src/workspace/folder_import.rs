@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -56,6 +57,7 @@ pub struct FolderImportResult {
     pub inserted: usize,
     pub updated: usize,
     pub skipped: usize,
+    pub conflicts: usize,
     pub created_project: bool,
 }
 
@@ -181,6 +183,11 @@ pub async fn import_folder(
      ),
     scan: FolderScan,
 ) -> Result<FolderImportResult> {
+    let scanned_paths = scan
+        .documents
+        .iter()
+        .map(|document| document.path.to_string_lossy().into_owned())
+        .collect::<HashSet<_>>();
     let (result, indexed_notes) = db
         .transaction::<_, (FolderImportResult, Vec<(i64, String, i64)>), anyhow::Error>(|txn| {
             Box::pin(async move {
@@ -220,6 +227,7 @@ pub async fn import_folder(
                 let mut inserted_count = 0usize;
                 let mut updated_count = 0usize;
                 let mut skipped_count = scan.skipped_files;
+                let mut conflict_count = 0usize;
                 let mut indexed_notes = Vec::new();
 
                 for document in scan.documents {
@@ -237,14 +245,45 @@ pub async fn import_folder(
                             continue;
                         }
 
-                        let indexed_content = document.content.clone();
+                        let (cached_content, external_base_content, conflict) =
+                            if let Some(base_content) =
+                                existing.external_file_base_content.as_deref()
+                            {
+                                let local_has_changes = existing.cached_content != base_content;
+                                let external_has_changes = document.content != base_content;
+                                let conflict = local_has_changes && external_has_changes;
+                                let cached_content = if external_has_changes && !local_has_changes {
+                                    document.content.clone()
+                                } else {
+                                    existing.cached_content.clone()
+                                };
+                                let external_base_content = if external_has_changes && !conflict {
+                                    Some(document.content.clone())
+                                } else {
+                                    Some(base_content.to_string())
+                                };
+                                (cached_content, external_base_content, conflict)
+                            } else if document.content == existing.cached_content {
+                                (
+                                    existing.cached_content.clone(),
+                                    Some(document.content.clone()),
+                                    false,
+                                )
+                            } else {
+                                (existing.cached_content.clone(), None, true)
+                            };
+                        if conflict {
+                            conflict_count = conflict_count.saturating_add(1);
+                        }
+                        let indexed_content = cached_content.clone();
                         let updated = note::ActiveModel {
                             id: Set(existing.id),
                             title: Set(document.title),
                             project_id: Set(Some(project_id)),
                             file_path: Set(Some(path_string)),
                             file_managed_by_app: Set(false),
-                            cached_content: Set(document.content),
+                            cached_content: Set(cached_content),
+                            external_file_base_content: Set(external_base_content),
                             file_missing_since: Set(None),
                             updated_at: Set(now_ts()),
                             ..Default::default()
@@ -262,6 +301,7 @@ pub async fn import_folder(
                             file_path: Set(Some(path_string)),
                             file_managed_by_app: Set(false),
                             cached_content: Set(document.content),
+                            external_file_base_content: Set(Some(indexed_content.clone())),
                             file_missing_since: Set(None),
                             created_at: Set(now),
                             updated_at: Set(now),
@@ -274,12 +314,55 @@ pub async fn import_folder(
                     }
                 }
 
+                let project_notes = Note::find()
+                    .filter(note::Column::ProjectId.eq(Some(project_id)))
+                    .all(txn)
+                    .await?;
+                for existing in project_notes {
+                    let Some(file_path) = existing.file_path.as_deref() else {
+                        continue;
+                    };
+                    let path = Path::new(file_path);
+                    if existing.file_managed_by_app
+                        || !path.starts_with(&scan.root)
+                        || scanned_paths.contains(file_path)
+                        || path.try_exists()?
+                    {
+                        continue;
+                    }
+
+                    let local_has_changes = existing
+                        .external_file_base_content
+                        .as_deref()
+                        .map(|base| existing.cached_content != base)
+                        .unwrap_or(!existing.cached_content.is_empty());
+                    let external_file_base_content =
+                        if existing.external_file_base_content.is_none() && local_has_changes {
+                            Some(String::new())
+                        } else {
+                            existing.external_file_base_content.clone()
+                        };
+                    if local_has_changes {
+                        conflict_count = conflict_count.saturating_add(1);
+                    }
+                    note::ActiveModel {
+                        id: Set(existing.id),
+                        external_file_base_content: Set(external_file_base_content),
+                        file_missing_since: Set(Some(now_ts())),
+                        updated_at: Set(now_ts()),
+                        ..Default::default()
+                    }
+                    .update(txn)
+                    .await?;
+                }
+
                 Ok((
                     FolderImportResult {
                         project_name,
                         inserted: inserted_count,
                         updated: updated_count,
                         skipped: skipped_count,
+                        conflicts: conflict_count,
                         created_project,
                     },
                     indexed_notes,
@@ -304,7 +387,7 @@ fn now_ts() -> i64 {
 mod tests {
     use super::*;
     use migration::{Migrator, MigratorTrait};
-    use sea_orm::{Database, EntityTrait};
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, Database, EntityTrait};
 
     #[test]
     fn scan_discovers_supported_text_and_prunes_generated_directories() -> Result<()> {
@@ -375,6 +458,128 @@ mod tests {
         assert!(!notes[0].file_managed_by_app);
         let links = crate::note::links::load_note_links(&db, notes[0].id).await?;
         assert_eq!(links.unresolved.len(), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn folder_refresh_preserves_local_and_external_changes_as_a_conflict() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+        let directory = tempfile::tempdir()?;
+        let note_path = directory.path().join("notes.md");
+        fs::write(&note_path, "base")?;
+        import_folder(&db, scan_folder(directory.path())?).await?;
+
+        let note = Note::find()
+            .one(&db)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("imported note does not exist"))?;
+        note::ActiveModel {
+            id: Set(note.id),
+            cached_content: Set("local edit".to_string()),
+            ..Default::default()
+        }
+        .update(&db)
+        .await?;
+        fs::write(&note_path, "external edit")?;
+
+        let refreshed = import_folder(&db, scan_folder(directory.path())?).await?;
+        let stored = Note::find_by_id(note.id)
+            .one(&db)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("note does not exist"))?;
+
+        assert_eq!(refreshed.conflicts, 1);
+        assert_eq!(stored.cached_content, "local edit");
+        assert_eq!(stored.external_file_base_content.as_deref(), Some("base"));
+
+        let refreshed_again = import_folder(&db, scan_folder(directory.path())?).await?;
+        let stored_again = Note::find_by_id(note.id)
+            .one(&db)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("note does not exist after refresh"))?;
+        assert_eq!(refreshed_again.conflicts, 1);
+        assert_eq!(stored_again.cached_content, "local edit");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refresh_with_an_unknown_external_base_keeps_the_cached_draft() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+        let directory = tempfile::tempdir()?;
+        let note_path = directory.path().join("notes.md");
+        fs::write(&note_path, "original disk content")?;
+        import_folder(&db, scan_folder(directory.path())?).await?;
+
+        let note = Note::find()
+            .one(&db)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("imported note does not exist"))?;
+        note::ActiveModel {
+            id: Set(note.id),
+            cached_content: Set("cached Castle draft".to_string()),
+            external_file_base_content: Set(None),
+            ..Default::default()
+        }
+        .update(&db)
+        .await?;
+        fs::write(&note_path, "new disk content")?;
+
+        let refreshed = import_folder(&db, scan_folder(directory.path())?).await?;
+        let stored = Note::find_by_id(note.id)
+            .one(&db)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("note does not exist"))?;
+        assert_eq!(refreshed.conflicts, 1);
+        assert_eq!(stored.cached_content, "cached Castle draft");
+        assert_eq!(stored.external_file_base_content, None);
+
+        let refreshed_again = import_folder(&db, scan_folder(directory.path())?).await?;
+        let stored_again = Note::find_by_id(note.id)
+            .one(&db)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("note does not exist after refresh"))?;
+        assert_eq!(refreshed_again.conflicts, 1);
+        assert_eq!(stored_again.cached_content, "cached Castle draft");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn folder_refresh_detects_deleted_files_without_dropping_local_drafts() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+        let directory = tempfile::tempdir()?;
+        let note_path = directory.path().join("notes.md");
+        fs::write(&note_path, "base")?;
+        import_folder(&db, scan_folder(directory.path())?).await?;
+
+        let note = Note::find()
+            .one(&db)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("imported note does not exist"))?;
+        note::ActiveModel {
+            id: Set(note.id),
+            cached_content: Set("local draft".to_string()),
+            ..Default::default()
+        }
+        .update(&db)
+        .await?;
+        fs::remove_file(&note_path)?;
+
+        let refreshed = import_folder(&db, scan_folder(directory.path())?).await?;
+        let stored = Note::find_by_id(note.id)
+            .one(&db)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("note does not exist"))?;
+
+        assert_eq!(refreshed.conflicts, 1);
+        assert_eq!(stored.cached_content, "local draft");
+        assert_eq!(stored.external_file_base_content.as_deref(), Some("base"));
+        assert!(stored.file_missing_since.is_some());
 
         Ok(())
     }

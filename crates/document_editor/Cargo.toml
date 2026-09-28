@@ -22,6 +22,7 @@ document_export = { path = "../document_export" }
 runtime = { path = "../runtime" }
 settings = { path = "../settings" }
 workspace = { path = "../workspace" }
+text_diff = { path = "../text_diff" }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

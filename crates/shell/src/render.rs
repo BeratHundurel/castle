@@ -562,6 +562,11 @@ fn save_state_status(
         SaveState::Saved => (IconName::CircleCheck, cx.theme().success, "Saved"),
         SaveState::Dirty => (IconName::Asterisk, cx.theme().warning, "Unsaved changes"),
         SaveState::Saving => (IconName::Loader, cx.theme().info, "Saving"),
+        SaveState::Conflict => (
+            IconName::TriangleAlert,
+            cx.theme().warning,
+            "Conflict needs review",
+        ),
         SaveState::Missing => (IconName::TriangleAlert, cx.theme().warning, "File missing"),
         SaveState::Error(_) => (IconName::TriangleAlert, cx.theme().danger, "Save failed"),
     }

@@ -13,6 +13,7 @@ pub struct Model {
     pub file_path: Option<String>,
     pub file_managed_by_app: bool,
     pub cached_content: String,
+    pub external_file_base_content: Option<String>,
     pub file_missing_since: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,

@@ -4,6 +4,7 @@ mod attachments;
 mod board_embeds;
 mod document_state;
 mod emmet;
+mod external_conflict;
 mod file_paths;
 mod formatting;
 pub mod links;
@@ -246,6 +247,10 @@ impl DocumentEditorView {
             persistence: PersistenceState {
                 current_path: None,
                 file_managed_by_app: false,
+                external_file_is_missing: false,
+                external_file_base_content: None,
+                external_file_conflict: None,
+                external_file_monitor_task: None,
                 save_state: SaveState::Saved,
                 load_error: None,
                 is_loading: true,

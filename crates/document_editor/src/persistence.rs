@@ -3,6 +3,7 @@ use gpui_kit::{Context, SharedString, Task, Window};
 use std::{
     fs::read_to_string,
     fs::{create_dir_all, remove_file, write},
+    io::ErrorKind,
     path::PathBuf,
     sync::Arc,
 };
@@ -69,9 +70,10 @@ impl DocumentEditorView {
 
             let path = model.file_path.as_ref().map(PathBuf::from);
             let cached_content = model.cached_content.clone();
+            let external_base_content = model.external_file_base_content.clone();
 
-            let cached_epoch = if path.is_none() || !cached_content.is_empty() {
-                this.update_in(window, |this, window, cx| {
+            let cached_epoch = this
+                .update_in(window, |this, window, cx| {
                     this.load_model(
                         model.clone(),
                         cached_content.clone(),
@@ -82,10 +84,7 @@ impl DocumentEditorView {
                     );
                     this.persistence.auto_save_epoch
                 })
-                .ok()
-            } else {
-                None
-            };
+                .ok();
 
             let Some(path) = path else {
                 return;
@@ -97,6 +96,67 @@ impl DocumentEditorView {
                 .await
             {
                 Ok(content) => {
+                    if !model.file_managed_by_app {
+                        let seeded_external_base = this
+                            .update_in(window, |this, _, cx| {
+                                this.persistence.external_file_is_missing = false;
+                                let local_content = this.editor.read(cx).value().to_string();
+                                if let Some(base_content) = external_base_content.as_deref() {
+                                    if content == base_content {
+                                        return false;
+                                    }
+                                    this.set_external_file_conflict(
+                                        base_content.to_string(),
+                                        local_content,
+                                        Some(content.clone()),
+                                        cx,
+                                    );
+                                } else if local_content == content {
+                                    this.persistence.external_file_base_content =
+                                        Some(content.clone());
+                                    return true;
+                                } else {
+                                    this.set_external_file_conflict(
+                                        cached_content.clone(),
+                                        local_content,
+                                        Some(content.clone()),
+                                        cx,
+                                    );
+                                }
+                                false
+                            })
+                            .ok()
+                            .unwrap_or(false);
+
+                        if seeded_external_base {
+                            let update_db = db.clone();
+                            let seeded_content = content.clone();
+                            let _ = app_runtime
+                                .spawn_tokio(window.background_executor(), async move {
+                                    storage::note::documents::persist_external_file_base(
+                                        &update_db,
+                                        note_id,
+                                        seeded_content,
+                                    )
+                                    .await
+                                })
+                                .await;
+                        }
+                        if model.file_missing_since.is_some() {
+                            let update_db = db.clone();
+                            let _ = app_runtime
+                                .spawn_tokio(window.background_executor(), async move {
+                                    storage::note::documents::clear_document_missing(
+                                        &update_db,
+                                        note_id,
+                                    )
+                                    .await
+                                })
+                                .await;
+                        }
+                        return;
+                    }
+
                     if model.cached_content != content || model.file_missing_since.is_some() {
                         let update_db = db.clone();
                         let update_content = content.clone();
@@ -130,7 +190,38 @@ impl DocumentEditorView {
                     })
                     .ok();
                 }
-                Err(_) => {
+                Err(error) => {
+                    if !model.file_managed_by_app
+                        && error.kind() == ErrorKind::NotFound
+                        && let Some(base_content) = external_base_content.clone()
+                        && (model.file_missing_since.is_none()
+                            || model.cached_content != base_content)
+                    {
+                        if model.file_missing_since.is_none() {
+                            let update_db = db.clone();
+                            let _ = app_runtime
+                                .spawn_tokio(window.background_executor(), async move {
+                                    storage::note::documents::mark_document_missing(
+                                        &update_db,
+                                        note_id,
+                                    )
+                                    .await
+                                })
+                                .await;
+                        }
+                        this.update_in(window, |this, _, cx| {
+                            let local_content = this.editor.read(cx).value().to_string();
+                            this.set_external_file_conflict(
+                                base_content,
+                                local_content.clone(),
+                                None,
+                                cx,
+                            );
+                        })
+                        .ok();
+                        return;
+                    }
+
                     if model.file_missing_since.is_none() {
                         let update_db = db.clone();
                         let _ = app_runtime.spawn_tokio(window.background_executor(), async move {
@@ -168,6 +259,11 @@ impl DocumentEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let external_file_base_content = model.external_file_base_content.clone();
+        let has_external_draft = !model.file_managed_by_app
+            && external_file_base_content
+                .as_deref()
+                .is_some_and(|base| model.cached_content != base);
         self.inspector_links.relation_signature =
             storage::workspace::links::workspace_relation_signature(&content);
         self.title = model.title.into();
@@ -184,12 +280,18 @@ impl DocumentEditorView {
                 self.inspector_links.workspace_catalog.clone(),
             );
         self.persistence.file_managed_by_app = model.file_managed_by_app;
+        self.persistence.external_file_is_missing =
+            !model.file_managed_by_app && (model.file_missing_since.is_some() || missing);
+        self.persistence.external_file_base_content = external_file_base_content;
+        self.persistence.external_file_conflict = None;
         self.persistence.auto_save_epoch = self.persistence.auto_save_epoch.saturating_add(1);
         self.persistence.is_loading = is_loading;
         self.persistence.load_error = None;
 
         self.persistence.save_state = if missing {
             SaveState::Missing
+        } else if has_external_draft {
+            SaveState::Dirty
         } else {
             SaveState::Saved
         };
@@ -213,6 +315,7 @@ impl DocumentEditorView {
         }
         self.schedule_document_analysis(false, cx);
         self.refresh_board_embeds(cx);
+        self.start_external_file_monitor(window, cx);
 
         cx.notify();
     }
@@ -226,6 +329,7 @@ impl DocumentEditorView {
     }
 
     pub(super) fn mark_file_missing(&mut self, cx: &mut Context<Self>) {
+        self.persistence.external_file_is_missing = !self.persistence.file_managed_by_app;
         self.persistence.is_loading = false;
         self.persistence.load_error = None;
         self.persistence.save_state = SaveState::Missing;
@@ -240,7 +344,9 @@ impl DocumentEditorView {
         self.analysis.outline_source_highlight = None;
         self.analysis.outline_source_highlight_task = None;
         let old_save_state = self.persistence.save_state.clone();
-        if !matches!(self.persistence.save_state, SaveState::Missing) {
+        if self.persistence.external_file_conflict.is_some() {
+            self.persistence.save_state = SaveState::Conflict;
+        } else if !matches!(self.persistence.save_state, SaveState::Missing) {
             self.persistence.save_state = SaveState::Dirty;
         }
 
@@ -271,33 +377,134 @@ impl DocumentEditorView {
                     let note_id = this.note_id;
                     let path = this.persistence.current_path.clone();
                     let is_missing = matches!(this.persistence.save_state, SaveState::Missing);
+                    let file_managed_by_app = this.persistence.file_managed_by_app;
+                    let external_base = this.persistence.external_file_base_content.clone();
+                    let has_conflict = this.persistence.external_file_conflict.is_some();
                     let content = this.editor.read(cx).value();
 
-                    if path.is_some() && !is_missing {
+                    if path.is_some() && !is_missing && !has_conflict {
                         this.persistence.save_state = SaveState::Saving;
                         cx.notify();
                     }
 
-                    Some((note_id, path, is_missing, content))
+                    Some((
+                        note_id,
+                        path,
+                        is_missing,
+                        file_managed_by_app,
+                        external_base,
+                        has_conflict,
+                        content,
+                    ))
                 })
                 .ok()
                 .flatten();
 
-            let Some((note_id, path, is_missing, content)) = save_request else {
+            let Some((
+                note_id,
+                path,
+                is_missing,
+                file_managed_by_app,
+                external_base,
+                has_conflict,
+                content,
+            )) = save_request
+            else {
                 return;
             };
 
             let db = this
                 .read_with(cx, |_, cx| cx.global::<AppRuntime>().store())
                 .ok();
-
             let Some(db) = db else {
                 return;
             };
 
-            let result = if let Some(path) = path
+            let mut external_conflict = None;
+            if !file_managed_by_app
                 && !is_missing
+                && !has_conflict
+                && let (Some(path), Some(expected_base)) = (path.as_ref(), external_base.as_ref())
             {
+                let read_path = path.clone();
+                let current = cx
+                    .background_executor()
+                    .spawn(async move { read_to_string(read_path) })
+                    .await;
+                match current {
+                    Ok(current) if current == *expected_base => {}
+                    Ok(current) => external_conflict = Some(Some(current)),
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        external_conflict = Some(None);
+                    }
+                    Err(error) => {
+                        let message =
+                            format!("Could not re-read the external file before saving: {error}");
+                        this.update(cx, |this, cx| {
+                            this.persistence.save_state = SaveState::Error(message.into());
+                            cx.notify();
+                        })
+                        .ok();
+                        return;
+                    }
+                }
+            }
+
+            if let Some(external) = external_conflict {
+                let draft = content.to_string();
+                let save_db = db.clone();
+                let cached = app_runtime
+                    .spawn_tokio(cx.background_executor(), async move {
+                        storage::note::documents::persist_document_content(
+                            &save_db,
+                            note_id,
+                            draft.clone(),
+                            false,
+                        )
+                        .await
+                    })
+                    .await;
+                match cached {
+                    Ok(Ok(())) => {
+                        let base = external_base.unwrap_or_default();
+                        this.update(cx, |this, cx| {
+                            this.set_external_file_conflict(
+                                base,
+                                content.to_string(),
+                                external,
+                                cx,
+                            );
+                        })
+                        .ok();
+                    }
+                    Ok(Err(error)) => {
+                        let message = error.to_string();
+                        this.update(cx, |this, cx| {
+                            this.persistence.save_state = SaveState::Error(message.into());
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                    Err(error) => {
+                        let message = format!("Failed to join autosave task: {error}");
+                        this.update(cx, |this, cx| {
+                            this.persistence.save_state = SaveState::Error(message.into());
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                }
+                return;
+            }
+
+            let external_file = path.is_some() && !file_managed_by_app;
+            let can_write_file = path.is_some()
+                && !is_missing
+                && !has_conflict
+                && (file_managed_by_app || external_base.is_some());
+            let result = if can_write_file {
+                let path = path.unwrap_or_default();
+                let path_string = path.to_string_lossy().into_owned();
                 let content_to_write = content.to_string();
                 let write_result = cx
                     .background_executor()
@@ -311,56 +518,72 @@ impl DocumentEditorView {
 
                 match write_result {
                     Ok(()) => {
-                        let persisted_content = content.clone();
-                        let save_db = db.clone();
+                        let persisted_content = content.to_string();
                         match app_runtime
                             .spawn_tokio(cx.background_executor(), async move {
-                                storage::note::documents::persist_document_content(
-                                    &save_db,
+                                storage::note::documents::persist_document_to_path(
+                                    &db,
                                     note_id,
-                                    persisted_content.to_string(),
-                                    true,
+                                    path_string,
+                                    file_managed_by_app,
+                                    persisted_content,
                                 )
                                 .await
                             })
                             .await
                         {
-                            Ok(Ok(_)) => Ok(()),
-                            Ok(Err(err)) => Err(err.to_string()),
-                            Err(err) => Err(format!("Failed to join autosave task: {err}")),
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(error)) => Err(error.to_string()),
+                            Err(error) => Err(format!("Failed to join autosave task: {error}")),
                         }
                     }
-                    Err(err) => Err(err),
+                    Err(error) => Err(error),
                 }
             } else {
-                let persisted_content = content.clone();
+                let persisted_content = content.to_string();
                 match app_runtime
                     .spawn_tokio(cx.background_executor(), async move {
                         storage::note::documents::persist_document_content(
                             &db,
                             note_id,
-                            persisted_content.to_string(),
+                            persisted_content,
                             false,
                         )
                         .await
                     })
                     .await
                 {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(err)) => Err(err.to_string()),
-                    Err(err) => Err(format!("Failed to join autosave task: {err}")),
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(error) => Err(format!("Failed to join autosave task: {error}")),
                 }
             };
 
             match result {
-                Ok(_) => {
+                Ok(()) => {
                     this.update(cx, |this, cx| {
+                        if this.persistence.auto_save_epoch != epoch {
+                            return;
+                        }
+                        if can_write_file && !file_managed_by_app {
+                            this.persistence.external_file_base_content = Some(content.to_string());
+                            this.persistence.external_file_is_missing = false;
+                        }
                         let workspace_relation_signature =
                             storage::workspace::links::workspace_relation_signature(&content);
                         let workspace_links_changed =
                             this.inspector_links.relation_signature != workspace_relation_signature;
                         this.inspector_links.relation_signature = workspace_relation_signature;
-                        this.persistence.save_state = this.resolve_save_state(&content, cx);
+                        if let Some(conflict) = this.persistence.external_file_conflict.as_mut() {
+                            conflict.local = this.editor.read(cx).value();
+                            this.persistence.save_state = SaveState::Conflict;
+                        } else if is_missing {
+                            this.persistence.save_state = SaveState::Missing;
+                        } else if external_file && external_base.is_none() {
+                            this.persistence.save_state = SaveState::Dirty;
+                        } else {
+                            this.persistence.save_state = this.resolve_save_state(&content, cx);
+                        }
                         if this.persistence.save_state == SaveState::Saved {
                             this.refresh_note_links_with_runtime(app_runtime.clone(), cx);
                             cx.emit(DocumentEditorEvent::Saved(this.note_id));
@@ -368,19 +591,20 @@ impl DocumentEditorView {
                                 cx.emit(DocumentEditorEvent::WorkspaceLinksChanged);
                             }
                         }
+                        cx.notify();
                     })
                     .ok();
                 }
-                Err(err) => {
-                    this.update(cx, |this, _cx| {
-                        this.persistence.save_state = SaveState::Error(err.into());
+                Err(error) => {
+                    this.update(cx, |this, cx| {
+                        this.persistence.save_state = SaveState::Error(error.into());
+                        cx.notify();
                     })
                     .ok();
                 }
             }
         }));
     }
-
     pub fn save(&mut self, cx: &mut Context<Self>) {
         let (path, file_managed_by_app) = self
             .persistence
@@ -414,6 +638,7 @@ impl DocumentEditorView {
     pub fn can_manage_in_castle(&self) -> bool {
         self.is_externally_tracked()
             && !self.persistence.is_loading
+            && self.persistence.external_file_conflict.is_none()
             && !matches!(self.persistence.save_state, SaveState::Saving)
     }
 
@@ -509,6 +734,10 @@ impl DocumentEditorView {
         replaced_path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        if self.persistence.external_file_conflict.is_some() {
+            return;
+        }
+
         self.persistence.auto_save_epoch = self.persistence.auto_save_epoch.saturating_add(1);
         self.persistence.save_state = SaveState::Saving;
 
@@ -518,11 +747,48 @@ impl DocumentEditorView {
         let db = app_runtime.store();
         let saved_path = path.clone();
         let path_string = path.display().to_string();
+        let should_check_external_file =
+            !file_managed_by_app && self.persistence.current_path.as_ref() == Some(&path);
+        let expected_external_base = self.persistence.external_file_base_content.clone();
 
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let content_to_write = content.to_string();
+            if should_check_external_file {
+                let check_path = path.clone();
+                let current = cx
+                    .background_executor()
+                    .spawn(async move { read_to_string(check_path) })
+                    .await;
+                let external = match current {
+                    Ok(current) => Some(current),
+                    Err(error) if error.kind() == ErrorKind::NotFound => None,
+                    Err(error) => {
+                        let message =
+                            format!("Could not re-read the external file before saving: {error}");
+                        this.update(cx, |this, cx| {
+                            this.persistence.save_state = SaveState::Error(message.into());
+                            cx.notify();
+                        })
+                        .ok();
+                        return;
+                    }
+                };
+                let expected_external = expected_external_base.clone();
+                if external.as_deref() != expected_external.as_deref() {
+                    this.update(cx, |this, cx| {
+                        this.set_external_file_conflict(
+                            expected_external.unwrap_or_default(),
+                            content.to_string(),
+                            external,
+                            cx,
+                        );
+                    })
+                    .ok();
+                    return;
+                }
+            }
             let write_path = path.clone();
             let result = cx
                 .background_executor()
@@ -579,6 +845,10 @@ impl DocumentEditorView {
                             this.persistence.current_path.as_ref() != Some(&saved_path);
                         this.persistence.current_path = Some(saved_path);
                         this.persistence.file_managed_by_app = file_managed_by_app;
+                        this.persistence.external_file_is_missing = false;
+                        this.persistence.external_file_base_content =
+                            (!file_managed_by_app).then(|| content.to_string());
+                        this.persistence.external_file_conflict = None;
                         this.persistence.is_loading = false;
                         let workspace_relation_signature =
                             storage::workspace::links::workspace_relation_signature(&content);
@@ -618,6 +888,18 @@ impl DocumentEditorView {
         saved_content: &SharedString,
         cx: &mut Context<Self>,
     ) -> SaveState {
+        if self.persistence.external_file_conflict.is_some() {
+            return SaveState::Conflict;
+        }
+        if !self.persistence.file_managed_by_app
+            && self
+                .persistence
+                .external_file_base_content
+                .as_deref()
+                .is_some_and(|base| base != saved_content.as_ref())
+        {
+            return SaveState::Dirty;
+        }
         let current = self.editor.read(cx).value();
         if current == *saved_content {
             SaveState::Saved

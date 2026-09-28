@@ -42,6 +42,10 @@ pub(super) enum DocumentInspectorTab {
 pub(super) struct PersistenceState {
     pub(super) current_path: Option<PathBuf>,
     pub(super) file_managed_by_app: bool,
+    pub(super) external_file_is_missing: bool,
+    pub(super) external_file_base_content: Option<String>,
+    pub(super) external_file_conflict: Option<ExternalFileConflict>,
+    pub(super) external_file_monitor_task: Option<Task<()>>,
     pub(super) save_state: SaveState,
     pub(super) load_error: Option<SharedString>,
     pub(super) is_loading: bool,
@@ -50,6 +54,13 @@ pub(super) struct PersistenceState {
     pub(super) load_task: Option<Task<()>>,
     pub(super) auto_save_task: Option<Task<()>>,
     pub(super) format_task: Option<Task<()>>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ExternalFileConflict {
+    pub(super) base: SharedString,
+    pub(super) local: SharedString,
+    pub(super) external: Option<SharedString>,
 }
 
 pub(super) struct AnalysisState {

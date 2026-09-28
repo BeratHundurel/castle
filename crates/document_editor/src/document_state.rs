@@ -49,6 +49,7 @@ pub enum SaveState {
     Saved,
     Dirty,
     Saving,
+    Conflict,
     Missing,
     Error(SharedString),
 }

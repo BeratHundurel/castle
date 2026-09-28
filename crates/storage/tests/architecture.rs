@@ -71,6 +71,7 @@ fn workspace_packages_follow_the_allowed_dependency_graph() {
                 "runtime",
                 "settings",
                 "storage",
+                "text_diff",
                 "workspace",
             ]),
         ),

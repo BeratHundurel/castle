@@ -251,6 +251,12 @@ impl Render for DocumentEditorView {
             .on_action(cx.listener(Self::on_action_vim_key))
             .capture_key_down(cx.listener(Self::on_vim_key_down))
             .capture_action(cx.listener(Self::on_action_vim_insert_escape))
+            .children(
+                self.persistence
+                    .external_file_conflict
+                    .is_some()
+                    .then(|| self.render_external_conflict_banner(cx)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -583,6 +589,11 @@ fn save_state_status(
         SaveState::Saved => (IconName::CircleCheck, cx.theme().success, "Saved".into()),
         SaveState::Dirty => (IconName::Asterisk, cx.theme().warning, "Unsaved".into()),
         SaveState::Saving => (IconName::Loader, cx.theme().info, "Saving".into()),
+        SaveState::Conflict => (
+            IconName::TriangleAlert,
+            cx.theme().warning,
+            "Conflict".into(),
+        ),
         SaveState::Missing => (
             IconName::TriangleAlert,
             cx.theme().warning,
