@@ -148,7 +148,7 @@ impl DocumentEditorView {
                                                 .text_color(if row.disabled {
                                                     cx.theme().muted_foreground.opacity(0.65)
                                                 } else if is_selected {
-                                                    cx.theme().primary
+                                                    cx.theme().accent_foreground
                                                 } else {
                                                     cx.theme().muted_foreground
                                                 })

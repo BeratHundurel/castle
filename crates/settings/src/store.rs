@@ -87,8 +87,10 @@ pub struct AppSettings {
 pub(crate) struct StoredSettings {
     theme_name: String,
     font_family: String,
+    font_family_customized: bool,
     font_size: f64,
     radius: f64,
+    radius_customized: bool,
     show_sidebar: bool,
     sidebar_width: f64,
     scrollbar_show: String,
@@ -126,8 +128,10 @@ impl Default for StoredSettings {
         Self {
             theme_name: DEFAULT_THEME_NAME.to_string(),
             font_family: DEFAULT_FONT_FAMILY.to_string(),
+            font_family_customized: false,
             font_size: DEFAULT_FONT_SIZE,
             radius: DEFAULT_RADIUS,
+            radius_customized: false,
             show_sidebar: DEFAULT_SHOW_SIDEBAR,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             scrollbar_show: DEFAULT_SCROLLBAR_SHOW.to_string(),
@@ -313,13 +317,20 @@ impl AppSettings {
     }
 
     pub fn font_family(cx: &App) -> SharedString {
-        cx.global::<Self>().values.font_family.as_str().into()
+        let settings = cx.global::<Self>();
+        if !settings.values.font_family_customized
+            && settings.values.font_family == DEFAULT_FONT_FAMILY
+        {
+            return Theme::global(cx).font_family.clone();
+        }
+        settings.values.font_family.as_str().into()
     }
 
     pub fn set_font_family(font_family: SharedString, cx: &mut App) {
         apply_font_family(font_family.as_ref(), cx);
         Self::update(cx, |settings| {
             settings.values.font_family = font_family.to_string();
+            settings.values.font_family_customized = true;
         });
         cx.refresh_windows();
     }
@@ -336,6 +347,7 @@ impl AppSettings {
         apply_radius(radius, cx);
         Self::update(cx, |settings| {
             settings.values.radius = radius;
+            settings.values.radius_customized = true;
         });
         cx.refresh_windows();
     }
@@ -732,21 +744,45 @@ fn normalize_font_family(font_family: &str, default: &str) -> String {
     }
 }
 
-fn apply_theme_name(theme_name: &str, cx: &mut App) {
+fn apply_theme_name(
+    theme_name: &str,
+    cx: &mut App,
+) -> Option<std::rc::Rc<gpui_kit::component::ThemeConfig>> {
     let theme_name = SharedString::from(theme_name);
-    if let Some(theme_config) = ThemeRegistry::global(cx).themes().get(&theme_name).cloned() {
-        Theme::global_mut(cx).apply_config(&theme_config);
-    }
+    let theme_config = ThemeRegistry::global(cx)
+        .themes()
+        .get(&theme_name)
+        .cloned()?;
+
+    Theme::global_mut(cx).apply_config(&theme_config);
+    Some(theme_config)
 }
 
 fn apply_values_to_theme(values: &StoredSettings, cx: &mut App) {
-    apply_theme_name(&values.theme_name, cx);
+    let theme_config = apply_theme_name(&values.theme_name, cx);
+    let theme_font_family = theme_config
+        .as_ref()
+        .and_then(|theme_config| theme_config.font_family.as_ref());
+
+    if values.font_family_customized
+        || values.font_family != DEFAULT_FONT_FAMILY
+        || theme_font_family.is_none()
+    {
+        apply_font_family(&values.font_family, cx);
+    }
+
     // Keep focus on the control's existing 1px border; the kit's outer ring
     // is too prominent for Castle's compact surfaces.
     Theme::global_mut(cx).focus_ring = false;
-    apply_font_family(&values.font_family, cx);
     apply_font_size(values.font_size, cx);
-    apply_radius(values.radius, cx);
+    let theme_radius = theme_config
+        .as_ref()
+        .and_then(|theme_config| theme_config.radius);
+
+    if values.radius_customized || values.radius != DEFAULT_RADIUS || theme_radius.is_none() {
+        apply_radius(values.radius, cx);
+    }
+
     apply_scrollbar_show(&values.scrollbar_show, cx);
     apply_editor_font_family(&values.editor_font_family, cx);
     apply_editor_font_size(values.editor_font_size, cx);

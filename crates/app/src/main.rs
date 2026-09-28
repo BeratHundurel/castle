@@ -219,6 +219,14 @@ fn init_http_client(cx: &mut App) {
 }
 
 fn init_themes(cx: &mut App) {
+    let fluent_theme = match app::fluent_theme::theme_set_with_system_accent() {
+        Ok(theme_set) => theme_set,
+        Err(error) => {
+            eprintln!("Failed to prepare Windows Fluent themes: {error}");
+            include_str!("../../../themes/windows_fluent.json").to_string()
+        }
+    };
+
     let theme_contents = [
         include_str!("../../../themes/ayu.json"),
         include_str!("../../../themes/catppuccin.json"),
@@ -231,6 +239,7 @@ fn init_themes(cx: &mut App) {
         include_str!("../../../themes/twilight.json"),
         include_str!("../../../themes/spaceduck.json"),
         include_str!("../../../themes/sick.json"),
+        fluent_theme.as_str(),
     ];
 
     for content in theme_contents {
