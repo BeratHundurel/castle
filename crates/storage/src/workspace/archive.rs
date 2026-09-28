@@ -73,6 +73,8 @@ pub struct WorkspaceArchiveCounts {
     pub workflows: usize,
     #[serde(default)]
     pub workflow_runs: usize,
+    #[serde(default)]
+    pub calendar_reminders: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +141,8 @@ struct ArchiveData {
     workflows: Vec<ArchiveWorkflow>,
     #[serde(default)]
     workflow_runs: Vec<ArchiveWorkflowRun>,
+    #[serde(default)]
+    calendar_reminders: Vec<ArchiveCalendarReminder>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -403,6 +407,16 @@ struct ArchiveWorkflowRun {
     finished_at: Option<i64>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ArchiveCalendarReminder {
+    id: i64,
+    title: String,
+    date: String,
+    notified_on: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
 const fn default_archive_enabled() -> bool {
     true
 }
@@ -432,6 +446,7 @@ impl ArchiveData {
             recurring_tasks: self.recurring_tasks.len(),
             workflows: self.workflows.len(),
             workflow_runs: self.workflow_runs.len(),
+            calendar_reminders: self.calendar_reminders.len(),
         }
     }
 }
@@ -692,6 +707,15 @@ async fn load_archive_data(db: &impl ConnectionTrait, data_dir: &Path) -> Result
         .await?
         .into_iter()
         .map(archive_workflow_run_from_row)
+        .collect::<Result<Vec<_>>>()?;
+    let calendar_reminders = db
+        .query_all_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT id, title, date, notified_on, created_at, updated_at FROM calendar_reminder ORDER BY id",
+        ))
+        .await?
+        .into_iter()
+        .map(archive_calendar_reminder_from_row)
         .collect::<Result<Vec<_>>>()?;
 
     let note_attachments = notes
@@ -976,6 +1000,20 @@ async fn load_archive_data(db: &impl ConnectionTrait, data_dir: &Path) -> Result
         recurring_tasks,
         workflows,
         workflow_runs,
+        calendar_reminders,
+    })
+}
+
+fn archive_calendar_reminder_from_row(
+    row: sea_orm::QueryResult,
+) -> Result<ArchiveCalendarReminder> {
+    Ok(ArchiveCalendarReminder {
+        id: row.try_get("", "id")?,
+        title: row.try_get("", "title")?,
+        date: row.try_get("", "date")?,
+        notified_on: row.try_get("", "notified_on")?,
+        created_at: row.try_get("", "created_at")?,
+        updated_at: row.try_get("", "updated_at")?,
     })
 }
 
@@ -1679,6 +1717,10 @@ fn validate_archive_data(data: &ArchiveData, entries: &HashMap<String, Vec<u8>>)
         data.recurring_tasks.iter().map(|item| item.id),
     )?;
     let _ = validate_id_set(
+        "calendar reminder",
+        data.calendar_reminders.iter().map(|item| item.id),
+    )?;
+    let _ = validate_id_set(
         "workflow run",
         data.workflow_runs.iter().map(|item| item.id),
     )?;
@@ -1901,6 +1943,18 @@ fn validate_archive_data(data: &ArchiveData, entries: &HashMap<String, Vec<u8>>)
             bail!("workflow run {} has an unsupported status", run.id);
         }
         validate_json::<Vec<WorkflowAction>>(&run.actions_json, "workflow run actions")?;
+    }
+    for reminder in &data.calendar_reminders {
+        calendar::CalendarDate::parse(&reminder.date)
+            .with_context(|| format!("calendar reminder {} has an invalid date", reminder.id))?;
+        if let Some(notified_on) = &reminder.notified_on {
+            calendar::CalendarDate::parse(notified_on).with_context(|| {
+                format!(
+                    "calendar reminder {} has an invalid notification date",
+                    reminder.id
+                )
+            })?;
+        }
     }
 
     Ok(())
@@ -2360,6 +2414,22 @@ async fn import_into_transaction(
                     item.next_on.clone().into(),
                     item.until_on.clone().into(),
                     item.enabled.into(),
+                    item.created_at.into(),
+                    item.updated_at.into(),
+                ],
+            ))
+            .await?;
+    }
+
+    for item in &data.calendar_reminders {
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO calendar_reminder (title, date, notified_on, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    item.title.clone().into(),
+                    item.date.clone().into(),
+                    item.notified_on.clone().into(),
                     item.created_at.into(),
                     item.updated_at.into(),
                 ],
@@ -3025,6 +3095,7 @@ async fn clear_workspace(db: &impl ConnectionTrait) -> Result<()> {
         "workflow_run",
         "workflow",
         "recurring_task",
+        "calendar_reminder",
         "saved_board_view",
         "board_property_option",
         "board_property",
@@ -3128,6 +3199,101 @@ mod tests {
         assert!(data.recurring_tasks.is_empty());
         assert!(data.workflows.is_empty());
         assert!(data.workflow_runs.is_empty());
+        assert!(data.calendar_reminders.is_empty());
+
+        let mut legacy_counts = serde_json::to_value(WorkspaceArchiveCounts::default())?;
+        legacy_counts
+            .as_object_mut()
+            .context("archive counts should serialize as an object")?
+            .remove("calendar_reminders");
+        let legacy_counts = serde_json::from_value::<WorkspaceArchiveCounts>(legacy_counts)?;
+        assert_eq!(legacy_counts.calendar_reminders, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn calendar_reminders_round_trip_and_merge_with_notification_state() -> Result<()> {
+        let source_db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&source_db, None).await?;
+        source_db
+            .execute_unprepared(
+                "INSERT INTO calendar_reminder (id, title, date, notified_on, created_at, updated_at)
+                 VALUES (73, 'Quarterly review', '2026-10-01', '2026-10-01', 123, 456)",
+            )
+            .await?;
+        let source_dir = tempfile::tempdir()?;
+        let archive_path = source_dir.path().join("reminders.castle.zip");
+        let export =
+            export_workspace(&source_db, source_dir.path(), br#"{}"#, &archive_path).await?;
+        assert_eq!(export.counts.calendar_reminders, 1);
+
+        let target_db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&target_db, None).await?;
+        target_db
+            .execute_unprepared(
+                "INSERT INTO calendar_reminder (title, date, notified_on, created_at, updated_at)
+                 VALUES ('Starter reminder', '2026-09-30', NULL, 1, 2)",
+            )
+            .await?;
+        let target_dir = tempfile::tempdir()?;
+
+        let replace = import_workspace(
+            &target_db,
+            target_dir.path(),
+            &archive_path,
+            ImportMode::Replace,
+        )
+        .await?;
+        assert_eq!(replace.counts.calendar_reminders, 1);
+        let restored = target_db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT title, date, notified_on, created_at, updated_at FROM calendar_reminder",
+            ))
+            .await?
+            .context("replace import should restore the calendar reminder")?;
+        assert_eq!(restored.try_get::<String>("", "title")?, "Quarterly review");
+        assert_eq!(restored.try_get::<String>("", "date")?, "2026-10-01");
+        assert_eq!(
+            restored.try_get::<Option<String>>("", "notified_on")?,
+            Some("2026-10-01".to_string())
+        );
+        assert_eq!(restored.try_get::<i64>("", "created_at")?, 123);
+        assert_eq!(restored.try_get::<i64>("", "updated_at")?, 456);
+
+        let merge_db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&merge_db, None).await?;
+        merge_db
+            .execute_unprepared(
+                "INSERT INTO calendar_reminder (id, title, date, notified_on, created_at, updated_at)
+                 VALUES (73, 'Keep current', '2026-11-01', NULL, 789, 790)",
+            )
+            .await?;
+        let merge_dir = tempfile::tempdir()?;
+        let merge = import_workspace(
+            &merge_db,
+            merge_dir.path(),
+            &archive_path,
+            ImportMode::Merge,
+        )
+        .await?;
+        assert_eq!(merge.counts.calendar_reminders, 1);
+        let reminders = merge_db
+            .query_all_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT id, title, date FROM calendar_reminder ORDER BY title",
+            ))
+            .await?;
+        assert_eq!(reminders.len(), 2);
+        assert_eq!(reminders[0].try_get::<i64>("", "id")?, 73);
+        assert_eq!(reminders[0].try_get::<String>("", "title")?, "Keep current");
+        assert_eq!(reminders[0].try_get::<String>("", "date")?, "2026-11-01");
+        assert_ne!(reminders[1].try_get::<i64>("", "id")?, 73);
+        assert_eq!(
+            reminders[1].try_get::<String>("", "title")?,
+            "Quarterly review"
+        );
+        assert_eq!(reminders[1].try_get::<String>("", "date")?, "2026-10-01");
         Ok(())
     }
 
@@ -3308,9 +3474,12 @@ mod tests {
         fs::create_dir_all(&note_attachment_dir)?;
         let note_attachment_path = note_attachment_dir.join("image.png");
         fs::write(&note_attachment_path, b"note image")?;
+        let note_document_attachment_path = note_attachment_dir.join("design-brief.pdf");
+        fs::write(&note_document_attachment_path, b"note PDF bytes")?;
         let first_content = format!(
-            "Intro ![image](<{}>) [[Second]]",
-            note_attachment_path.to_string_lossy().replace('\\', "/")
+            "Intro ![image](<{}>) [[Second]]\n\n[Design brief](<attachments/{}/design-brief.pdf>)",
+            note_attachment_path.to_string_lossy().replace('\\', "/"),
+            first_note.id
         );
         fs::write(&first_note_file, &first_content)?;
         fs::write(&second_note_file, "Second body")?;
@@ -3329,7 +3498,14 @@ mod tests {
             .join(entry.id.to_string());
         fs::create_dir_all(&entry_attachment_dir)?;
         fs::write(entry_attachment_dir.join("card.png"), b"entry image")?;
-        let entry_description = format!("![card](attachments/entries/{}/card.png)", entry.id);
+        fs::write(
+            entry_attachment_dir.join("budget.csv"),
+            b"year,amount\n2026,42\n",
+        )?;
+        let entry_description = format!(
+            "![card](attachments/entries/{}/card.png)\n\n[Budget](attachments/entries/{}/budget.csv)",
+            entry.id, entry.id
+        );
         entry::ActiveModel {
             id: Set(entry.id),
             description: Set(entry_description),
@@ -3365,6 +3541,13 @@ mod tests {
         let entry_attachment = entry_attachment::ActiveModel {
             entry_id: Set(entry.id),
             file_name: Set("card.png".to_string()),
+            ..Default::default()
+        }
+        .insert(&source_db)
+        .await?;
+        let entry_document_attachment = entry_attachment::ActiveModel {
+            entry_id: Set(entry.id),
+            file_name: Set("budget.csv".to_string()),
             ..Default::default()
         }
         .insert(&source_db)
@@ -3489,8 +3672,8 @@ mod tests {
                 notes: 2,
                 board_labels: 1,
                 entry_labels: 1,
-                entry_attachments: 1,
-                note_attachments: 1,
+                entry_attachments: 2,
+                note_attachments: 2,
                 checklist_items: 1,
                 board_properties: 1,
                 property_options: 1,
@@ -3504,6 +3687,7 @@ mod tests {
                 recurring_tasks: 1,
                 workflows: 1,
                 workflow_runs: 1,
+                calendar_reminders: 0,
             }
         );
 
@@ -3520,6 +3704,20 @@ mod tests {
             zip.by_name(&format!(
                 "attachments/entries/n{}/a{}-card.png",
                 entry.id, entry_attachment.id
+            ))
+            .is_ok()
+        );
+        assert!(
+            zip.by_name(&format!(
+                "attachments/notes/n{}/design-brief.pdf",
+                first_note.id
+            ))
+            .is_ok()
+        );
+        assert!(
+            zip.by_name(&format!(
+                "attachments/entries/n{}/a{}-budget.csv",
+                entry.id, entry_document_attachment.id
             ))
             .is_ok()
         );
@@ -3581,13 +3779,16 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert_eq!(
             entries[0].description,
-            format!("![card](attachments/entries/{}/card.png)", entries[0].id)
+            format!(
+                "![card](attachments/entries/{}/card.png)\n\n[Budget](attachments/entries/{}/budget.csv)",
+                entries[0].id, entries[0].id
+            )
         );
         assert_eq!(
             notes[0].cached_content,
             format!(
-                "Intro ![image](<attachments/{}/image.png>) [[Second]]",
-                notes[0].id
+                "Intro ![image](<attachments/{}/image.png>) [[Second]]\n\n[Design brief](<attachments/{}/design-brief.pdf>)",
+                notes[0].id, notes[0].id
             )
         );
         assert!(notes[0].file_managed_by_app);
@@ -3621,6 +3822,27 @@ mod tests {
             )?,
             b"entry image"
         );
+        assert_eq!(
+            fs::read(
+                target_dir
+                    .path()
+                    .join("attachments")
+                    .join(notes[0].id.to_string())
+                    .join("design-brief.pdf")
+            )?,
+            b"note PDF bytes"
+        );
+        assert_eq!(
+            fs::read(
+                target_dir
+                    .path()
+                    .join("attachments")
+                    .join("entries")
+                    .join(entries[0].id.to_string())
+                    .join("budget.csv")
+            )?,
+            b"year,amount\n2026,42\n"
+        );
         assert!(
             board::Entity::find_by_id(boards[0].id)
                 .one(&target_db)
@@ -3637,7 +3859,7 @@ mod tests {
                 .await?,
             1
         );
-        assert_eq!(entry_attachment::Entity::find().count(&target_db).await?, 1);
+        assert_eq!(entry_attachment::Entity::find().count(&target_db).await?, 2);
         assert_eq!(board_property::Entity::find().count(&target_db).await?, 1);
         assert_eq!(
             board_property_option::Entity::find()
