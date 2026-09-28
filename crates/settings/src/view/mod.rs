@@ -1,4 +1,4 @@
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme, Disableable as _, Icon, IconName, IndexPath, Sizable as _, Size, ThemeRegistry,
@@ -427,7 +427,7 @@ fn settings_sidebar_footer(
         )
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn start_at_login_field(settings: Entity<SettingsView>) -> SettingField<SharedString> {
     let settings_for_render = settings.clone();
     SettingField::render(move |options, _window, cx| {
@@ -589,13 +589,13 @@ fn setting_pages(settings: Entity<SettingsView>, cx: &mut App) -> Vec<SettingPag
                     )
                     .description("Choose when scrollbars are shown in long lists and editors."),
                 ]),
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 SettingGroup::new().title("Startup").items(vec![
                     SettingItem::new(
                         "Start Castle at Login",
                         start_at_login_field(settings.clone()),
                     )
-                    .description("Launch Castle automatically each time you sign in to Windows."),
+                    .description("Launch Castle automatically when you sign in."),
                 ]),
                 SettingGroup::new().title("Tray").items(vec![
                     SettingItem::new(

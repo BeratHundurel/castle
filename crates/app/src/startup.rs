@@ -18,13 +18,86 @@ pub fn set_start_at_login(enabled: bool) -> Result<()> {
     #[cfg(target_os = "windows")]
     return windows_registry::set_start_at_login(enabled);
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    return linux_autostart::set_start_at_login(enabled);
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         if enabled {
-            anyhow::bail!("Start at login is currently supported on Windows only");
+            anyhow::bail!("Start at login is not supported on this platform");
         }
 
         Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_autostart {
+    use std::{env, fs, path::PathBuf};
+
+    use anyhow::{Context as _, Result, bail};
+
+    pub(super) fn set_start_at_login(enabled: bool) -> Result<()> {
+        let entry_path = autostart_entry_path()?;
+        if !enabled {
+            match fs::remove_file(&entry_path) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => {
+                    return Err(error).context("Could not remove Castle's autostart entry");
+                }
+            }
+        }
+
+        let executable = env::current_exe().context("Could not find the Castle executable")?;
+        let executable = executable
+            .to_str()
+            .context("Castle's executable path is not valid UTF-8")?;
+
+        let command = desktop_exec(executable)?;
+        let contents = format!(
+            "[Desktop Entry]\nType=Application\nName=Castle\nExec={command}\nTerminal=false\nNoDisplay=true\n"
+        );
+
+        let parent = entry_path
+            .parent()
+            .context("Could not determine the autostart directory")?;
+
+        fs::create_dir_all(parent).context("Could not create the autostart directory")?;
+        fs::write(entry_path, contents).context("Could not write Castle's autostart entry")
+    }
+
+    fn autostart_entry_path() -> Result<PathBuf> {
+        let config_home = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+
+        let config_home = match config_home {
+            Some(path) => path,
+            None => env::var_os("HOME")
+                .map(PathBuf::from)
+                .context("Could not determine the user's home directory")?
+                .join(".config"),
+        };
+
+        Ok(config_home.join("autostart").join("castle.desktop"))
+    }
+
+    fn desktop_exec(executable: &str) -> Result<String> {
+        if executable
+            .chars()
+            .any(|character| matches!(character, '\n' | '\r'))
+        {
+            bail!("Castle's executable path contains a line break");
+        }
+
+        let escaped = executable
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`")
+            .replace('%', "%%");
+        Ok(format!("\"{escaped}\" --start-in-tray"))
     }
 }
 

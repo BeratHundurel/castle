@@ -33,6 +33,9 @@ pub fn install_board_gateway(cx: &mut gpui_kit::App) {
 const RETRY_DELAY: Duration = Duration::from_secs(300);
 const MAX_DEADLINE_SLEEP: Duration = Duration::from_secs(12 * 60 * 60);
 
+#[cfg(target_os = "linux")]
+static LINUX_NOTIFICATION_AVAILABILITY: OnceLock<NotificationAvailability> = OnceLock::new();
+
 #[derive(Clone, Debug)]
 enum ReminderNotification {
     Card(DueReminder),
@@ -41,7 +44,10 @@ enum ReminderNotification {
 
 type ReminderPresenter = dyn Fn(&ReminderNotification) -> anyhow::Result<()> + Send + Sync;
 
-pub fn start(store: Store, database_path: &Path) {
+pub async fn start(store: Store, database_path: &Path) {
+    #[cfg(target_os = "linux")]
+    initialize_linux_notifications().await;
+
     let wake = REMINDER_WAKE
         .get_or_init(|| Arc::new(Notify::new()))
         .clone();
@@ -65,6 +71,27 @@ pub fn start(store: Store, database_path: &Path) {
         )
         .await;
     });
+}
+
+#[cfg(target_os = "linux")]
+async fn initialize_linux_notifications() {
+    let probe = tokio::task::spawn_blocking(notify_rust::get_server_information);
+    let availability = match tokio::time::timeout(Duration::from_secs(2), probe).await {
+        Ok(Ok(Ok(_))) => NotificationAvailability::Enabled,
+        Ok(Ok(Err(error))) => {
+            eprintln!("Could not access the Linux notification service: {error}");
+            NotificationAvailability::Unavailable
+        }
+        Ok(Err(error)) => {
+            eprintln!("Linux notification service probe failed: {error}");
+            NotificationAvailability::Unavailable
+        }
+        Err(_) => {
+            eprintln!("Linux notification service probe timed out");
+            NotificationAvailability::Unavailable
+        }
+    };
+    let _ = LINUX_NOTIFICATION_AVAILABILITY.set(availability);
 }
 
 fn watch_database_changes(
@@ -209,7 +236,15 @@ pub(crate) fn availability() -> NotificationAvailability {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub(crate) fn availability() -> NotificationAvailability {
+    LINUX_NOTIFICATION_AVAILABILITY
+        .get()
+        .copied()
+        .unwrap_or(NotificationAvailability::Unavailable)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub(crate) fn availability() -> NotificationAvailability {
     NotificationAvailability::Unsupported
 }
@@ -219,7 +254,7 @@ pub(crate) fn show_test_notification() -> anyhow::Result<()> {
     show_toast(
         "Castle notifications are working",
         "Test notification",
-        "Card reminders will appear here when they become due.",
+        "Reminders will appear here when they become due.",
         false,
     )
 }
@@ -273,7 +308,7 @@ async fn deliver_due_reminders(
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn show_system_notification(reminder: &ReminderNotification) -> anyhow::Result<()> {
     ensure_notifications_available()?;
     match reminder {
@@ -295,7 +330,7 @@ fn show_system_notification(reminder: &ReminderNotification) -> anyhow::Result<(
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn show_system_notification(_: &ReminderNotification) -> anyhow::Result<()> {
     anyhow::bail!("system notifications are not implemented for this platform")
 }
@@ -304,13 +339,13 @@ fn ensure_notifications_available() -> anyhow::Result<()> {
     match availability() {
         NotificationAvailability::Enabled => Ok(()),
         NotificationAvailability::DisabledForApplication => {
-            anyhow::bail!("Windows notifications are disabled for Castle")
+            anyhow::bail!("System notifications are disabled for Castle")
         }
         NotificationAvailability::DisabledForUser => {
-            anyhow::bail!("Windows notifications are turned off")
+            anyhow::bail!("System notifications are turned off")
         }
         NotificationAvailability::DisabledByPolicy => {
-            anyhow::bail!("Windows notifications are blocked by system policy")
+            anyhow::bail!("System notifications are blocked by system policy")
         }
         NotificationAvailability::Unsupported => {
             anyhow::bail!("system notifications are not supported on this platform")
@@ -342,7 +377,26 @@ fn show_toast(title: &str, text1: &str, text2: &str, is_reminder: bool) -> anyho
         .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn show_toast(title: &str, text1: &str, text2: &str, is_reminder: bool) -> anyhow::Result<()> {
+    let mut notification = notify_rust::Notification::new();
+    notification
+        .appname("Castle")
+        .summary(title)
+        .body(&format!("{text1}\n{text2}"))
+        .icon("dialog-information");
+
+    if is_reminder {
+        notification.urgency(notify_rust::Urgency::Critical);
+    }
+
+    notification
+        .show()
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("failed to show Linux system notification: {error}"))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn show_toast(_: &str, _: &str, _: &str, _: bool) -> anyhow::Result<()> {
     anyhow::bail!("system notifications are not implemented for this platform")
 }

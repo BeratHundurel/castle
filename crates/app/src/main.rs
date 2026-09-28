@@ -63,7 +63,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    system_notifications::start(store, &db_path);
+    system_notifications::start(store, &db_path).await;
 
     app.run(move |cx| {
         gpui_kit::init(cx);
@@ -92,16 +92,18 @@ async fn main() -> Result<()> {
         let initial_window = open_initial_window(start_in_tray, || window_factory(None, cx))
             .expect("Failed to open Castle window");
 
-        if let Err(_err) = tray::init(
+        if let Err(error) = tray::init(
             window_factory.clone(),
             initial_window,
             main_window_visibility.clone(),
             cx,
-        ) && start_in_tray
-        {
-            main_window_visibility.send_replace(true);
-            window_factory(None, cx)
-                .expect("Failed to open Castle window after tray initialization failed");
+        ) {
+            eprintln!("Failed to initialize Castle tray integration: {error}");
+            if start_in_tray {
+                main_window_visibility.send_replace(true);
+                window_factory(None, cx)
+                    .expect("Failed to open Castle window after tray initialization failed");
+            }
         }
     });
 
