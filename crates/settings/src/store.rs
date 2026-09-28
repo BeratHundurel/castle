@@ -38,12 +38,16 @@ pub const DEFAULT_QUICK_CAPTURE_SHORTCUT: &str = "Ctrl+Alt+N";
 const DEFAULT_AUTO_SAVE_DELAY: f64 = 1.2;
 const MIN_AUTO_SAVE_DELAY: f64 = 0.2;
 const MAX_AUTO_SAVE_DELAY: f64 = 10.0;
-const DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS: u32 = 1;
+pub const DEFAULT_AUTOMATIC_BACKUPS_ENABLED: bool = true;
+pub const DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS: u32 = 7;
 const MIN_AUTOMATIC_BACKUP_INTERVAL_DAYS: u32 = 1;
 const MAX_AUTOMATIC_BACKUP_INTERVAL_DAYS: u32 = 365;
-const DEFAULT_AUTOMATIC_BACKUP_RETENTION: u32 = 10;
+pub const DEFAULT_AUTOMATIC_BACKUP_RETENTION: u32 = 4;
 const MIN_AUTOMATIC_BACKUP_RETENTION: u32 = 1;
 const MAX_AUTOMATIC_BACKUP_RETENTION: u32 = 100;
+const LEGACY_DEFAULT_AUTOMATIC_BACKUPS_ENABLED: bool = false;
+const LEGACY_DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS: u32 = 1;
+const LEGACY_DEFAULT_AUTOMATIC_BACKUP_RETENTION: u32 = 10;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -112,6 +116,8 @@ pub(crate) struct StoredSettings {
     automatic_backups_enabled: bool,
     automatic_backup_interval_days: u32,
     automatic_backup_retention: u32,
+    #[serde(default = "backup_defaults_migration_pending")]
+    automatic_backup_defaults_migration_complete: bool,
     tab_session: TabSession,
 }
 
@@ -141,9 +147,10 @@ impl Default for StoredSettings {
             tray_shortcut: DEFAULT_TRAY_SHORTCUT.to_string(),
             quick_capture_shortcut: DEFAULT_QUICK_CAPTURE_SHORTCUT.to_string(),
             auto_save_delay: DEFAULT_AUTO_SAVE_DELAY,
-            automatic_backups_enabled: false,
+            automatic_backups_enabled: DEFAULT_AUTOMATIC_BACKUPS_ENABLED,
             automatic_backup_interval_days: DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS,
             automatic_backup_retention: DEFAULT_AUTOMATIC_BACKUP_RETENTION,
+            automatic_backup_defaults_migration_complete: true,
             tab_session: TabSession::default(),
         }
     }
@@ -154,11 +161,19 @@ impl Global for AppSettings {}
 impl AppSettings {
     pub fn load(data_dir: impl AsRef<Path>) -> Self {
         let path = data_dir.as_ref().join(SETTINGS_FILE_NAME);
+        let mut needs_backup_defaults_migration_persist = false;
         let mut values = match fs::read_to_string(&path) {
-            Ok(contents) => serde_json::from_str(&contents).unwrap_or_else(|err| {
-                eprintln!("Failed to parse settings from {}: {err}", path.display());
-                StoredSettings::default()
-            }),
+            Ok(contents) => match serde_json::from_str(&contents) {
+                Ok(mut values) => {
+                    needs_backup_defaults_migration_persist =
+                        migrate_legacy_automatic_backup_defaults(&mut values);
+                    values
+                }
+                Err(err) => {
+                    eprintln!("Failed to parse settings from {}: {err}", path.display());
+                    StoredSettings::default()
+                }
+            },
             Err(err) if err.kind() == ErrorKind::NotFound => StoredSettings::default(),
             Err(err) => {
                 eprintln!("Failed to read settings from {}: {err}", path.display());
@@ -167,11 +182,15 @@ impl AppSettings {
         };
         values.normalize();
 
-        Self {
+        let settings = Self {
             path,
             values,
             persistence: SettingsPersistence::default(),
+        };
+        if needs_backup_defaults_migration_persist {
+            settings.persist_sync();
         }
+        settings
     }
 
     pub fn apply_to_theme(&self, cx: &mut App) {
@@ -191,6 +210,7 @@ impl AppSettings {
             object.remove("automatic_backups_enabled");
             object.remove("automatic_backup_interval_days");
             object.remove("automatic_backup_retention");
+            object.remove("automatic_backup_defaults_migration_complete");
         }
         serde_json::to_string_pretty(&document)
     }
@@ -203,6 +223,10 @@ impl AppSettings {
             cx.global::<Self>().values.automatic_backup_interval_days;
 
         values.automatic_backup_retention = cx.global::<Self>().values.automatic_backup_retention;
+        values.automatic_backup_defaults_migration_complete = cx
+            .global::<Self>()
+            .values
+            .automatic_backup_defaults_migration_complete;
         values.normalize();
 
         let write = {
@@ -228,6 +252,10 @@ impl AppSettings {
             cx.global::<Self>().values.automatic_backup_interval_days;
 
         values.automatic_backup_retention = cx.global::<Self>().values.automatic_backup_retention;
+        values.automatic_backup_defaults_migration_complete = cx
+            .global::<Self>()
+            .values
+            .automatic_backup_defaults_migration_complete;
         values.normalize();
 
         let write = {
@@ -593,6 +621,30 @@ impl AppSettings {
     }
 }
 
+fn migrate_legacy_automatic_backup_defaults(values: &mut StoredSettings) -> bool {
+    if values.automatic_backup_defaults_migration_complete {
+        return false;
+    }
+
+    if values.automatic_backups_enabled != LEGACY_DEFAULT_AUTOMATIC_BACKUPS_ENABLED
+        || values.automatic_backup_interval_days != LEGACY_DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS
+        || values.automatic_backup_retention != LEGACY_DEFAULT_AUTOMATIC_BACKUP_RETENTION
+    {
+        values.automatic_backup_defaults_migration_complete = true;
+        return true;
+    }
+
+    values.automatic_backups_enabled = DEFAULT_AUTOMATIC_BACKUPS_ENABLED;
+    values.automatic_backup_interval_days = DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS;
+    values.automatic_backup_retention = DEFAULT_AUTOMATIC_BACKUP_RETENTION;
+    values.automatic_backup_defaults_migration_complete = true;
+    true
+}
+
+fn backup_defaults_migration_pending() -> bool {
+    false
+}
+
 impl StoredSettings {
     fn normalize(&mut self) {
         self.font_family = normalize_font_family(&self.font_family, DEFAULT_FONT_FAMILY);
@@ -811,6 +863,133 @@ mod tests {
     }
 
     #[test]
+    fn automatic_backups_default_to_weekly_and_preserve_saved_opt_out() {
+        let defaults = StoredSettings::default();
+        assert!(defaults.automatic_backups_enabled);
+        assert!(defaults.automatic_backup_defaults_migration_complete);
+        assert_eq!(
+            defaults.automatic_backup_interval_days,
+            DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS
+        );
+        assert_eq!(
+            defaults.automatic_backup_retention,
+            DEFAULT_AUTOMATIC_BACKUP_RETENTION
+        );
+
+        let legacy: StoredSettings = serde_json::from_str(r#"{"theme_name":"Sick"}"#)
+            .expect("legacy settings should use the current backup defaults");
+        assert!(legacy.automatic_backups_enabled);
+        assert_eq!(legacy.automatic_backup_interval_days, 7);
+        assert_eq!(legacy.automatic_backup_retention, 4);
+
+        let opted_out: StoredSettings =
+            serde_json::from_str(r#"{"automatic_backups_enabled":false}"#)
+                .expect("saved backup opt-out should deserialize");
+        assert!(!opted_out.automatic_backups_enabled);
+        assert_eq!(
+            opted_out.automatic_backup_interval_days,
+            DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS
+        );
+        assert_eq!(
+            opted_out.automatic_backup_retention,
+            DEFAULT_AUTOMATIC_BACKUP_RETENTION
+        );
+    }
+
+    #[test]
+    fn new_opt_out_with_legacy_interval_and_retention_survives_restart() {
+        let directory = tempfile::tempdir().expect("settings directory should be created");
+        let mut settings = AppSettings::load(directory.path());
+        assert!(settings.values.automatic_backup_defaults_migration_complete);
+
+        settings.values.automatic_backups_enabled = false;
+        settings.values.automatic_backup_interval_days = 1;
+        settings.values.automatic_backup_retention = 10;
+        settings.persist_sync();
+
+        let restored = AppSettings::load(directory.path());
+        assert!(!restored.values.automatic_backups_enabled);
+        assert_eq!(restored.values.automatic_backup_interval_days, 1);
+        assert_eq!(restored.values.automatic_backup_retention, 10);
+        assert!(restored.values.automatic_backup_defaults_migration_complete);
+    }
+
+    #[test]
+    fn loading_legacy_automatic_backup_defaults_migrates_and_persists_new_defaults() {
+        let directory = tempfile::tempdir().expect("settings directory should be created");
+        let settings_path = directory.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(
+            &settings_path,
+            r#"{
+                "automatic_backups_enabled": false,
+                "automatic_backup_interval_days": 1,
+                "automatic_backup_retention": 10
+            }"#,
+        )
+        .expect("legacy settings should be written");
+
+        let settings = AppSettings::load(directory.path());
+        assert!(settings.values.automatic_backups_enabled);
+        assert_eq!(
+            settings.values.automatic_backup_interval_days,
+            DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS
+        );
+        assert_eq!(
+            settings.values.automatic_backup_retention,
+            DEFAULT_AUTOMATIC_BACKUP_RETENTION
+        );
+        assert!(settings.values.automatic_backup_defaults_migration_complete);
+
+        let persisted: StoredSettings = serde_json::from_slice(
+            &std::fs::read(&settings_path).expect("migrated settings should be persisted"),
+        )
+        .expect("migrated settings should remain valid JSON");
+        assert!(persisted.automatic_backups_enabled);
+        assert_eq!(
+            persisted.automatic_backup_interval_days,
+            DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS
+        );
+        assert_eq!(
+            persisted.automatic_backup_retention,
+            DEFAULT_AUTOMATIC_BACKUP_RETENTION
+        );
+        assert!(persisted.automatic_backup_defaults_migration_complete);
+
+        let custom_directory =
+            tempfile::tempdir().expect("custom settings directory should be created");
+        let custom_settings_path = custom_directory.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(
+            &custom_settings_path,
+            r#"{
+                "automatic_backups_enabled": false,
+                "automatic_backup_interval_days": 30,
+                "automatic_backup_retention": 6
+            }"#,
+        )
+        .expect("custom settings should be written");
+
+        let custom_settings = AppSettings::load(custom_directory.path());
+        assert!(!custom_settings.values.automatic_backups_enabled);
+        assert_eq!(custom_settings.values.automatic_backup_interval_days, 30);
+        assert_eq!(custom_settings.values.automatic_backup_retention, 6);
+        assert!(
+            custom_settings
+                .values
+                .automatic_backup_defaults_migration_complete
+        );
+
+        let persisted_custom: StoredSettings = serde_json::from_slice(
+            &std::fs::read(&custom_settings_path)
+                .expect("old custom settings should persist the migration marker"),
+        )
+        .expect("custom settings should remain valid JSON");
+        assert!(!persisted_custom.automatic_backups_enabled);
+        assert_eq!(persisted_custom.automatic_backup_interval_days, 30);
+        assert_eq!(persisted_custom.automatic_backup_retention, 6);
+        assert!(persisted_custom.automatic_backup_defaults_migration_complete);
+    }
+
+    #[test]
     fn auto_save_delay_round_trips() {
         let settings: StoredSettings = serde_json::from_str(r#"{"auto_save_delay":2.5}"#)
             .expect("auto-save delay should deserialize");
@@ -960,6 +1139,7 @@ mod tests {
 
             let document = AppSettings::document_json(cx).expect("settings should serialize");
             assert!(!document.contains("tab_session"));
+            assert!(!document.contains("automatic_backup_defaults_migration_complete"));
             assert!(document.contains("theme_name"));
         });
     }

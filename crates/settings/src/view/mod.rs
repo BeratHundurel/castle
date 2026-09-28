@@ -21,8 +21,9 @@ use crate::shortcuts::shortcut_context_name;
 use std::{rc::Rc, sync::Arc};
 
 use crate::{
-    AppSettings, DEFAULT_QUICK_CAPTURE_SHORTCUT, DEFAULT_TRAY_SHORTCUT, ShortcutReference,
-    scrollbar_show_key,
+    AppSettings, DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS, DEFAULT_AUTOMATIC_BACKUP_RETENTION,
+    DEFAULT_AUTOMATIC_BACKUPS_ENABLED, DEFAULT_QUICK_CAPTURE_SHORTCUT, DEFAULT_TRAY_SHORTCUT,
+    ShortcutReference, scrollbar_show_key,
 };
 
 const SETTINGS_DIALOG_WIDTH: f32 = 960.0;
@@ -665,10 +666,10 @@ fn setting_pages(settings: Entity<SettingsView>, cx: &mut App) -> Vec<SettingPag
                                 },
                                 AppSettings::set_automatic_backup_interval_days,
                             )
-                            .default_value(1.0),
+                            .default_value(DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS as f64),
                         )
                         .description(
-                            "Choose 1 to 365 days between snapshots while Castle is running.",
+                            "Choose 1 to 365 days between snapshots while Castle is running. The default is 7 days.",
                         ),
                         SettingItem::new(
                             "Snapshots to keep",
@@ -681,10 +682,10 @@ fn setting_pages(settings: Entity<SettingsView>, cx: &mut App) -> Vec<SettingPag
                                 |cx: &App| AppSettings::automatic_backup_retention(cx) as f64,
                                 AppSettings::set_automatic_backup_retention,
                             )
-                            .default_value(10.0),
+                            .default_value(DEFAULT_AUTOMATIC_BACKUP_RETENTION as f64),
                         )
                         .description(
-                            "Keep 1 to 100 snapshots. Older ones are removed after a new snapshot is saved.",
+                            "Keep 1 to 100 snapshots. The default is 4; older snapshots are removed after a new one is saved.",
                         ),
                         automatic_backup_restore_item(settings.clone()),
                     ]),
@@ -1010,9 +1011,9 @@ fn automatic_backups_setting(settings: Entity<SettingsView>) -> SettingItem {
                 update(enabled, cx);
             }
         })
-        .default_value(false),
+        .default_value(DEFAULT_AUTOMATIC_BACKUPS_ENABLED),
     )
-    .description("Save local workspace snapshots while Castle is running. Off by default.")
+    .description("Save local workspace snapshots while Castle is running. On by default; a snapshot is created weekly and the 4 newest are kept.")
 }
 
 fn automatic_backup_restore_item(settings: Entity<SettingsView>) -> SettingItem {
