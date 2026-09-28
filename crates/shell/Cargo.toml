@@ -19,6 +19,7 @@ calendar = { path = "../calendar" }
 workflow = { path = "../workflow" }
 command_palette = { path = "../command_palette" }
 document_editor = { path = "../document_editor" }
+document_export = { path = "../document_export" }
 workspace = { path = "../workspace" }
 
 [dev-dependencies]

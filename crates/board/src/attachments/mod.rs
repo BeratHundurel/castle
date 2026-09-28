@@ -26,7 +26,7 @@ mod view;
 const ATTACHMENT_THUMBNAIL_WIDTH: u32 = 504;
 const ATTACHMENT_THUMBNAIL_HEIGHT: u32 = 300;
 
-struct CopiedImage {
+struct CopiedAttachment {
     file_name: String,
     path: PathBuf,
 }
@@ -35,7 +35,7 @@ type AttachmentPreviewSpec = (u32, PathBuf, PathBuf);
 type AttachmentPreview = (u32, PathBuf);
 
 impl BoardView {
-    pub(super) fn add_image_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn add_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry_id) = self.entry_editing.dialog.entry_id else {
             return;
         };
@@ -47,7 +47,7 @@ impl BoardView {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Attach images".into()),
+            prompt: Some("Attach files".into()),
         });
         let app_runtime = cx.global::<AppRuntime>().clone();
         let db = app_runtime.store();
@@ -60,13 +60,13 @@ impl BoardView {
             };
             let copied = cx
                 .background_executor()
-                .spawn(async move { copy_images(paths, &destination) })
+                .spawn(async move { copy_attachments(paths, &destination) })
                 .await;
             let mut errors = Vec::new();
             let copied = copied
                 .into_iter()
                 .filter_map(|result| match result {
-                    Ok(image) => Some(image),
+                    Ok(attachment) => Some(attachment),
                     Err(error) => {
                         errors.push(error);
                         None
@@ -86,7 +86,7 @@ impl BoardView {
 
             let (file_names, paths_for_cleanup): (Vec<_>, Vec<_>) = copied
                 .into_iter()
-                .map(|image| (image.file_name, image.path))
+                .map(|attachment| (attachment.file_name, attachment.path))
                 .unzip();
             let persistence = app_runtime
                 .spawn_tokio(cx.background_executor(), async move {
@@ -113,23 +113,28 @@ impl BoardView {
                             .find(|entry| entry.id == entry_id)
                         {
                             for attachment in &attachments {
-                                let original = attachment_path(
-                                    data_dir.as_path(),
-                                    attachment.entry_id,
-                                    attachment.file_name.as_ref(),
-                                );
-                                let thumbnail = attachment_thumbnail_path(
-                                    &attachment_directory(data_dir.as_path(), attachment.entry_id),
-                                    attachment.file_name.as_ref(),
-                                );
-                                this.entry_editing.attachment_preview_paths.insert(
-                                    attachment.id,
-                                    if thumbnail.exists() {
-                                        thumbnail
-                                    } else {
-                                        original
-                                    },
-                                );
+                                if is_previewable_image(Path::new(attachment.file_name.as_ref())) {
+                                    let original = attachment_path(
+                                        data_dir.as_path(),
+                                        attachment.entry_id,
+                                        attachment.file_name.as_ref(),
+                                    );
+                                    let thumbnail = attachment_thumbnail_path(
+                                        &attachment_directory(
+                                            data_dir.as_path(),
+                                            attachment.entry_id,
+                                        ),
+                                        attachment.file_name.as_ref(),
+                                    );
+                                    this.entry_editing.attachment_preview_paths.insert(
+                                        attachment.id,
+                                        if thumbnail.exists() {
+                                            thumbnail
+                                        } else {
+                                            original
+                                        },
+                                    );
+                                }
                             }
                             entry.attachments.extend(attachments);
                             this.emit_data_committed(cx, false);
@@ -140,7 +145,7 @@ impl BoardView {
                         }
                         window.push_notification(
                             Notification::success(format!(
-                                "Attached {count} image{}",
+                                "Attached {count} file{}",
                                 if count == 1 { "" } else { "s" }
                             )),
                             cx,
@@ -173,7 +178,7 @@ impl BoardView {
         .detach();
     }
 
-    pub(super) fn delete_image_attachment(
+    pub(super) fn delete_attachment(
         &mut self,
         attachment_id: u32,
         window: &mut Window,
@@ -258,6 +263,38 @@ impl BoardView {
             }
         })
         .detach();
+    }
+
+    pub(super) fn open_attachment(
+        &mut self,
+        attachment_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(attachment) = self
+            .data
+            .lists
+            .iter()
+            .flat_map(|list| list.entries.iter())
+            .flat_map(|entry| entry.attachments.iter())
+            .find(|attachment| attachment.id == attachment_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        let path = attachment_path(
+            cx.global::<AppRuntime>().data_dir(),
+            attachment.entry_id,
+            attachment.file_name.as_ref(),
+        );
+        match document_export::file_url(&path) {
+            Ok(url) => cx.open_url(&url),
+            Err(error) => window.push_notification(
+                Notification::error(format!("Could not open attachment: {error}")),
+                cx,
+            ),
+        }
     }
 }
 
@@ -345,6 +382,7 @@ fn attachment_preview_specs(
         .find(|entry| entry.id == entry_id)
         .into_iter()
         .flat_map(|entry| entry.attachments.iter())
+        .filter(|attachment| is_previewable_image(Path::new(attachment.file_name.as_ref())))
         .map(|attachment| {
             (
                 attachment.id,
@@ -394,7 +432,10 @@ async fn cleanup_copies(background: &gpui_kit::BackgroundExecutor, paths: Vec<Pa
         .await;
 }
 
-fn copy_images(paths: Vec<PathBuf>, destination: &Path) -> Vec<Result<CopiedImage, String>> {
+fn copy_attachments(
+    paths: Vec<PathBuf>,
+    destination: &Path,
+) -> Vec<Result<CopiedAttachment, String>> {
     if let Err(error) = fs::create_dir_all(destination) {
         return vec![Err(format!(
             "Could not create attachment folder {}: {error}",
@@ -404,22 +445,26 @@ fn copy_images(paths: Vec<PathBuf>, destination: &Path) -> Vec<Result<CopiedImag
 
     paths
         .into_iter()
-        .map(|source| copy_image(&source, destination))
+        .map(|source| copy_attachment(&source, destination))
         .collect()
 }
 
-fn copy_image(source: &Path, destination: &Path) -> Result<CopiedImage, String> {
-    let extension = normalized_image_extension(source)
-        .ok_or_else(|| format!("Unsupported image file: {}", source.display()))?;
+fn copy_attachment(source: &Path, destination: &Path) -> Result<CopiedAttachment, String> {
+    let extension = normalized_attachment_extension(source)?;
     let stem = source
         .file_stem()
         .and_then(|stem| stem.to_str())
         .map(sanitize_file_stem)
         .filter(|stem| !stem.is_empty())
-        .unwrap_or_else(|| "image".to_string());
+        .unwrap_or_else(|| "attachment".to_string());
+    let metadata = fs::metadata(source)
+        .map_err(|error| format!("Could not inspect {}: {error}", source.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("Attachment is not a file: {}", source.display()));
+    }
     let mut source_file = File::open(source)
         .map_err(|error| format!("Could not open {}: {error}", source.display()))?;
-    let path = write_unique_file(destination, &stem, extension, move |file| {
+    let path = write_unique_file(destination, &stem, extension.as_deref(), move |file| {
         io::copy(&mut source_file, file).map(|_| ())
     })
     .map_err(|error| format!("Could not copy {}: {error}", source.display()))?;
@@ -429,10 +474,12 @@ fn copy_image(source: &Path, destination: &Path) -> Result<CopiedImage, String> 
         .ok_or_else(|| "The attachment file name is not valid Unicode".to_string())?
         .to_string();
 
-    let thumbnail = attachment_thumbnail_path(destination, &file_name);
-    let _ = ensure_attachment_thumbnail(&path, &thumbnail);
+    if is_previewable_image(&path) {
+        let thumbnail = attachment_thumbnail_path(destination, &file_name);
+        let _ = ensure_attachment_thumbnail(&path, &thumbnail);
+    }
 
-    Ok(CopiedImage { file_name, path })
+    Ok(CopiedAttachment { file_name, path })
 }
 
 fn attachment_thumbnail_path(directory: &Path, file_name: &str) -> PathBuf {
@@ -463,7 +510,7 @@ fn ensure_attachment_thumbnail(source: &Path, thumbnail: &Path) -> Result<PathBu
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "The attachment thumbnail name is not valid Unicode".to_string())?;
-    let temporary = write_unique_file(directory, file_name, "tmp", |file| {
+    let temporary = write_unique_file(directory, file_name, Some("tmp"), |file| {
         preview
             .write_to(file, image::ImageFormat::Png)
             .map_err(io::Error::other)
@@ -494,7 +541,7 @@ fn ensure_attachment_thumbnail(source: &Path, thumbnail: &Path) -> Result<PathBu
 fn write_unique_file<F>(
     directory: &Path,
     stem: &str,
-    extension: &str,
+    extension: Option<&str>,
     writer: F,
 ) -> io::Result<PathBuf>
 where
@@ -504,9 +551,9 @@ where
     let mut suffix = 1usize;
     loop {
         let file_name = if suffix == 1 {
-            format!("{stem}.{extension}")
+            attachment_file_name(stem, extension)
         } else {
-            format!("{stem}-{suffix}.{extension}")
+            attachment_file_name(&format!("{stem}-{suffix}"), extension)
         };
         let path = directory.join(file_name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -526,6 +573,55 @@ where
             Err(error) => return Err(error),
         }
     }
+}
+
+fn attachment_file_name(stem: &str, extension: Option<&str>) -> String {
+    match extension {
+        Some(extension) => format!("{stem}.{extension}"),
+        None => stem.to_string(),
+    }
+}
+
+fn normalized_attachment_extension(path: &Path) -> Result<Option<String>, String> {
+    if let Some(extension) = normalized_image_extension(path) {
+        return Ok(Some(extension.to_string()));
+    }
+    let Some(extension) = path.extension() else {
+        return Ok(None);
+    };
+    let extension = extension.to_string_lossy();
+    if extension.is_empty() {
+        return Ok(None);
+    }
+    if extension.len() > 64 {
+        return Err(format!(
+            "File extension is too long to attach safely: {}",
+            path.display()
+        ));
+    }
+
+    let mut sanitized = String::with_capacity(extension.len());
+    let mut previous_was_separator = false;
+    for character in extension.chars() {
+        if character.is_alphanumeric() || matches!(character, '-' | '_' | '+') {
+            sanitized.push(character.to_ascii_lowercase());
+            previous_was_separator = false;
+        } else if !previous_was_separator {
+            sanitized.push('-');
+            previous_was_separator = true;
+        }
+    }
+    if !extension.chars().any(char::is_alphanumeric) {
+        return Err(format!(
+            "File extension cannot be preserved safely: {}",
+            path.display()
+        ));
+    }
+    Ok(Some(sanitized))
+}
+
+fn is_previewable_image(path: &Path) -> bool {
+    normalized_image_extension(path).is_some()
 }
 
 fn normalized_image_extension(path: &Path) -> Option<&'static str> {
@@ -566,7 +662,8 @@ mod tests {
 
     use super::{
         ATTACHMENT_THUMBNAIL_HEIGHT, ATTACHMENT_THUMBNAIL_WIDTH, attachment_preview_specs,
-        attachment_thumbnail_path, ensure_attachment_thumbnail, normalized_image_extension,
+        attachment_thumbnail_path, copy_attachments, ensure_attachment_thumbnail,
+        is_previewable_image, normalized_attachment_extension, normalized_image_extension,
         partition_cached_attachment_previews, sanitize_file_stem,
     };
     use crate::model::{BoardCardState, BoardListState, EntryAttachment};
@@ -578,6 +675,27 @@ mod tests {
             Some("jpg")
         );
         assert_eq!(normalized_image_extension(Path::new("notes.txt")), None);
+        assert_eq!(
+            normalized_attachment_extension(Path::new("budget.CSV")),
+            Ok(Some("csv".to_string()))
+        );
+        assert_eq!(
+            normalized_attachment_extension(Path::new("source.C++")),
+            Ok(Some("c++".to_string()))
+        );
+        assert_eq!(
+            normalized_attachment_extension(Path::new("README")),
+            Ok(None)
+        );
+        assert!(
+            normalized_attachment_extension(Path::new("source.???"))
+                .is_err_and(|error| error.contains("extension"))
+        );
+        let long_extension = format!("source.{}", "x".repeat(65));
+        assert!(
+            normalized_attachment_extension(Path::new(&long_extension))
+                .is_err_and(|error| error.contains("too long"))
+        );
     }
 
     #[test]
@@ -586,6 +704,32 @@ mod tests {
             sanitize_file_stem("Board capture (final)"),
             "Board-capture-final"
         );
+    }
+
+    #[test]
+    fn copies_non_image_attachments_without_creating_thumbnails() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source").join("Budget plan.CSV");
+        std::fs::create_dir_all(
+            source
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing parent"))?,
+        )?;
+        std::fs::write(&source, b"year,amount\n2026,42\n")?;
+        let destination = directory.path().join("attachments");
+
+        let results = copy_attachments(vec![source], &destination);
+        let attachment = results
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no copy result"))?
+            .map_err(anyhow::Error::msg)?;
+
+        assert_eq!(attachment.file_name, "Budget-plan.csv");
+        assert_eq!(std::fs::read(&attachment.path)?, b"year,amount\n2026,42\n");
+        assert!(!is_previewable_image(&attachment.path));
+        assert!(!attachment_thumbnail_path(&destination, &attachment.file_name).exists());
+        Ok(())
     }
 
     #[test]
@@ -628,11 +772,18 @@ mod tests {
             reminder_enabled: false,
             labels: vec![],
             checklist_items: vec![],
-            attachments: vec![EntryAttachment {
-                id: attachment_id,
-                entry_id: id,
-                file_name: file_name.into(),
-            }],
+            attachments: vec![
+                EntryAttachment {
+                    id: attachment_id,
+                    entry_id: id,
+                    file_name: file_name.into(),
+                },
+                EntryAttachment {
+                    id: attachment_id + 1,
+                    entry_id: id,
+                    file_name: "budget.csv".into(),
+                },
+            ],
             related_notes: vec![],
         };
         let cards = vec![BoardListState {

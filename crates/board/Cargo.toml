@@ -16,6 +16,7 @@ storage = { path = "../storage" }
 runtime = { path = "../runtime" }
 workspace = { path = "../workspace" }
 workflow = { path = "../workflow" }
+document_export = { path = "../document_export" }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

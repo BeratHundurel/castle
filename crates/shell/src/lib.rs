@@ -2,6 +2,7 @@ mod action;
 mod action_handlers;
 mod board_integration;
 mod board_navigation;
+mod export;
 use board_navigation::{BoardNavigation, StorageCalendarService};
 mod home;
 mod render;

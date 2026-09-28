@@ -37,6 +37,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging"] 
 windows = { version = "0.62.2", features = ["UI_Notifications", "Win32_System_Registry"] }
 tauri-winrt-notification = "0.8.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+notify-rust = { version = "4.18.0", default-features = false, features = ["z"] }
+
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 storage = { path = "../storage", features = ["test-support"] }

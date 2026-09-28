@@ -18,6 +18,7 @@ dprint-plugin-json = "0.22.1"
 dprint-plugin-markdown = "0.22.1"
 unicode-width = "0.2.2"
 storage = { path = "../storage" }
+document_export = { path = "../document_export" }
 runtime = { path = "../runtime" }
 settings = { path = "../settings" }
 workspace = { path = "../workspace" }

@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 impl BoardView {
     pub(crate) fn render_entry_attachments(
@@ -33,19 +34,19 @@ impl BoardView {
                             .child(format!("Attachments · {}", attachments.len())),
                     )
                     .child(
-                        Button::new("add-card-images")
+                        Button::new("add-card-attachments")
                             .icon(IconName::Plus)
                             .label("Attach")
                             .ghost()
                             .small()
                             .disabled(!can_attach)
                             .tooltip(if can_attach {
-                                "Choose one or more image files"
+                                "Choose one or more files"
                             } else {
                                 "Wait for this new card to finish saving"
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.add_image_attachments(window, cx);
+                                this.add_attachments(window, cx);
                             })),
                     ),
             )
@@ -59,7 +60,7 @@ impl BoardView {
                             .items_center()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Add screenshots or visual references to this card."),
+                            .child("Add files or visual references to this card."),
                     )
                 },
                 |this| {
@@ -77,7 +78,9 @@ impl BoardView {
                                     .attachment_preview_paths
                                     .get(&attachment_id)
                                     .cloned();
-                                let preview_is_pending = preview_path.is_none();
+                                let is_image =
+                                    is_previewable_image(Path::new(attachment.file_name.as_ref()));
+                                let preview_is_pending = is_image && preview_path.is_none();
                                 let preview_background = cx.theme().muted.opacity(0.18);
                                 let preview_foreground = cx.theme().muted_foreground;
                                 v_flex()
@@ -94,35 +97,50 @@ impl BoardView {
                                             .h(px(150.))
                                             .overflow_hidden()
                                             .bg(preview_background)
-                                            .when_some(preview_path, |this, path| {
-                                                this.child(
-                                                    img(path)
-                                                        .id((
-                                                            "card-attachment-preview",
-                                                            attachment_id as usize,
-                                                        ))
-                                                        .size_full()
-                                                        .object_fit(ObjectFit::Cover)
-                                                        .with_loading(move || {
-                                                            attachment_preview_loading(
-                                                                preview_foreground,
-                                                            )
-                                                        })
-                                                        .with_fallback(move || {
-                                                            attachment_preview_unavailable(
-                                                                preview_foreground,
-                                                            )
-                                                        }),
-                                                )
+                                            .when(is_image, |this| {
+                                                this.when_some(preview_path, |this, path| {
+                                                    this.child(
+                                                        img(path)
+                                                            .id((
+                                                                "card-attachment-preview",
+                                                                attachment_id as usize,
+                                                            ))
+                                                            .size_full()
+                                                            .object_fit(ObjectFit::Cover)
+                                                            .with_loading(move || {
+                                                                attachment_preview_loading(
+                                                                    preview_foreground,
+                                                                )
+                                                            })
+                                                            .with_fallback(move || {
+                                                                attachment_preview_unavailable(
+                                                                    preview_foreground,
+                                                                )
+                                                            }),
+                                                    )
+                                                })
+                                                .when(preview_is_pending, |this| {
+                                                    this.child(attachment_preview_loading(
+                                                        preview_foreground,
+                                                    ))
+                                                })
                                             })
-                                            .when(preview_is_pending, |this| {
-                                                this.child(attachment_preview_loading(
-                                                    preview_foreground,
-                                                ))
+                                            .when(!is_image, |this| {
+                                                this.child(
+                                                    v_flex()
+                                                        .size_full()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .gap_2()
+                                                        .text_xs()
+                                                        .text_color(preview_foreground)
+                                                        .child(Icon::new(IconName::File))
+                                                        .child("File attachment"),
+                                                )
                                             })
                                             .child(
                                                 Button::new((
-                                                    "delete-card-image",
+                                                    "delete-card-attachment",
                                                     attachment_id as usize,
                                                 ))
                                                 .icon(IconName::Delete)
@@ -135,7 +153,7 @@ impl BoardView {
                                                 .tooltip("Remove attachment")
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
-                                                        this.delete_image_attachment(
+                                                        this.delete_attachment(
                                                             attachment_id,
                                                             window,
                                                             cx,
@@ -145,14 +163,20 @@ impl BoardView {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .min_w_0()
-                                            .px_2()
-                                            .py_1p5()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(attachment.file_name),
+                                        Button::new((
+                                            "open-card-attachment",
+                                            attachment_id as usize,
+                                        ))
+                                        .icon(IconName::File)
+                                        .label(attachment.file_name.clone())
+                                        .ghost()
+                                        .small()
+                                        .tooltip("Open attachment")
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_attachment(attachment_id, window, cx);
+                                            }),
+                                        ),
                                     )
                             })),
                     )

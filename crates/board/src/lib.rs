@@ -4,6 +4,7 @@ mod color_contrast;
 mod drag;
 mod due_date;
 mod entry_dialog;
+mod export;
 mod filters;
 mod interactions;
 mod model;

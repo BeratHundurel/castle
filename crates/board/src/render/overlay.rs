@@ -325,20 +325,20 @@ impl BoardView {
                     if reminder_enabled {
                         "Castle will alert you on the due date or the next time it starts."
                     } else {
-                        "Windows is ready. Enable this card's reminder to receive an alert."
+                        "Notifications are ready. Enable this card's reminder to receive an alert."
                     },
                     IconName::CircleCheck,
                     cx.theme().success,
                 ),
                 crate::notifications::NotificationAvailability::DisabledForApplication => (
                     "System notifications off",
-                    "Windows is blocking Castle notifications. Enable them in Settings.",
+                    "Your system is blocking Castle notifications. Enable them in Settings.",
                     IconName::CircleX,
                     cx.theme().danger,
                 ),
                 crate::notifications::NotificationAvailability::DisabledForUser => (
                     "System notifications off",
-                    "Windows notifications are turned off. Enable them in Settings.",
+                    "System notifications are turned off. Enable them in Settings.",
                     IconName::CircleX,
                     cx.theme().danger,
                 ),

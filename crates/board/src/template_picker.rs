@@ -76,6 +76,7 @@ impl BoardTemplatePicker {
         else {
             return;
         };
+
         let title_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Board name")

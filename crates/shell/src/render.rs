@@ -109,6 +109,14 @@ impl AppShell {
             return div().into_any_element();
         };
 
+        if let OpenTabKind::Board { navigation, .. } = active_kind {
+            return if navigation.read(cx).is_board(cx) {
+                self.render_document_export_controls(cx)
+            } else {
+                div().into_any_element()
+            };
+        }
+
         if let OpenTabKind::Settings { view } = active_kind {
             return self
                 .render_settings_save_controls(view.clone(), cx)
@@ -172,6 +180,7 @@ impl AppShell {
                         ))
                     }),
             )
+            .child(self.render_document_export_controls(cx))
             .child(
                 Button::new("title-save-note")
                     .icon(IconName::Check)

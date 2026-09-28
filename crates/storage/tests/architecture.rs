@@ -51,7 +51,14 @@ fn workspace_packages_follow_the_allowed_dependency_graph() {
         ("settings", set(&[])),
         (
             "board",
-            set(&["calendar", "runtime", "storage", "workflow", "workspace"]),
+            set(&[
+                "calendar",
+                "document_export",
+                "runtime",
+                "storage",
+                "workflow",
+                "workspace",
+            ]),
         ),
         ("command_palette", set(&["runtime", "settings", "storage"])),
         ("quick_capture", set(&["runtime", "storage"])),
@@ -59,6 +66,7 @@ fn workspace_packages_follow_the_allowed_dependency_graph() {
         (
             "document_editor",
             set(&[
+                "document_export",
                 "mermaid_renderer",
                 "runtime",
                 "settings",
@@ -66,6 +74,7 @@ fn workspace_packages_follow_the_allowed_dependency_graph() {
                 "workspace",
             ]),
         ),
+        ("document_export", set(&[])),
         ("entity", set(&[])),
         ("migration", set(&[])),
         ("mermaid_renderer", set(&[])),
@@ -77,6 +86,7 @@ fn workspace_packages_follow_the_allowed_dependency_graph() {
                 "workflow",
                 "command_palette",
                 "document_editor",
+                "document_export",
                 "runtime",
                 "settings",
                 "storage",
@@ -90,6 +100,7 @@ fn workspace_packages_follow_the_allowed_dependency_graph() {
         ("calendar", set(&[])),
         ("workflow", set(&["mermaid_renderer"])),
         ("test_support", set(&[])),
+        ("text_diff", set(&[])),
         ("workspace", set(&["runtime", "settings", "storage"])),
     ]);
 
