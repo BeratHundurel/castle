@@ -597,6 +597,16 @@ impl CalendarWorkspace {
             .filter(|reminder| reminder.date == date_string)
             .collect::<Vec<_>>();
         let item_count = entries.len() + reminders.len();
+        let has_unscheduled_items =
+            self.is_board_calendar() && !self.unscheduled_entry_options().is_empty();
+        let has_board_items = self.lists.iter().any(|list| !list.entries.is_empty());
+        let has_selected_schedule_item = self
+            .state
+            .schedule_item_select
+            .read(cx)
+            .selected_value()
+            .is_some();
+        let schedule_item_saving = self.state.scheduling_item;
         let task_rows = entries.into_iter().map(|entry| {
             let entry_id = entry.entry_id;
             let status = calendar_entry_lifecycle(entry);
@@ -723,15 +733,125 @@ impl CalendarWorkspace {
                             )),
                     )
                     .child(
-                        Button::new("calendar-day-add-reminder")
-                            .icon(IconName::Plus)
-                            .label("Add reminder")
-                            .outline()
-                            .small()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.create_calendar_reminder(date_string.clone(), window, cx);
-                            })),
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                Button::new("calendar-day-add-reminder")
+                                    .icon(IconName::Plus)
+                                    .label("Add reminder")
+                                    .outline()
+                                    .small()
+                                    .flex_1()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.create_calendar_reminder(
+                                            date_string.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(self.is_board_calendar(), |this| {
+                                this.child(
+                                    Button::new("calendar-day-schedule-item")
+                                        .icon(IconName::Plus)
+                                        .label("Schedule item")
+                                        .outline()
+                                        .small()
+                                        .flex_1()
+                                        .disabled(schedule_item_saving)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_schedule_item_form(window, cx);
+                                        })),
+                                )
+                            }),
                     ),
+            )
+            .when(
+                self.is_board_calendar() && self.state.schedule_item_form_open,
+                |this| {
+                    this.child(
+                        v_flex()
+                            .id("calendar-day-schedule-item-form")
+                            .debug_selector(|| "calendar-day-schedule-item-form".into())
+                            .gap_2()
+                            .p_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border.opacity(0.72))
+                            .bg(theme.muted.opacity(0.12))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .child("Unscheduled board item"),
+                            )
+                            .child(
+                                Select::new(&self.state.schedule_item_select)
+                                    .id("calendar-day-schedule-item-picker")
+                                    .placeholder(if has_unscheduled_items {
+                                        "Choose an item"
+                                    } else {
+                                        "No unscheduled items"
+                                    })
+                                    .accessibility_label("Unscheduled board item")
+                                    .search_placeholder("Search items by title or list")
+                                    .menu_max_h(px(240.))
+                                    .disabled(schedule_item_saving || !has_unscheduled_items)
+                                    .w_full(),
+                            )
+                            .when(!has_unscheduled_items, |this| {
+                                this.child(
+                                    div().text_xs().text_color(theme.muted_foreground).child(
+                                        if has_board_items {
+                                            "All current board items already have a date."
+                                        } else {
+                                            "There are no items on this board yet."
+                                        },
+                                    ),
+                                )
+                            })
+                            .when_some(self.state.schedule_item_error.clone(), |this, error| {
+                                this.child(
+                                    div()
+                                        .debug_selector(|| {
+                                            "calendar-day-schedule-item-error".into()
+                                        })
+                                        .text_xs()
+                                        .text_color(theme.danger)
+                                        .child(error),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("calendar-day-schedule-item-confirm")
+                                            .label("Schedule for this day")
+                                            .primary()
+                                            .small()
+                                            .flex_1()
+                                            .disabled(
+                                                !has_selected_schedule_item || schedule_item_saving,
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.schedule_selected_item(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("calendar-day-schedule-item-cancel")
+                                            .label("Cancel")
+                                            .ghost()
+                                            .small()
+                                            .disabled(schedule_item_saving)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_schedule_item_form(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
             )
             .child(
                 v_flex()

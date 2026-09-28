@@ -16,7 +16,7 @@ use gpui_kit::component::{
     input::{Input, InputState},
     scroll::ScrollableElement as _,
     searchable_list::{SearchableListItem, SearchableVec},
-    select::{Select, SelectState},
+    select::{Select, SelectEvent, SelectState},
     v_flex,
 };
 use gpui_kit::{
@@ -237,6 +237,10 @@ pub(crate) struct CalendarPanelState {
     pub(crate) recurrence_on_schedule: bool,
     pub(crate) recurrence_form_open: bool,
     pub(crate) selected_date: Option<NaiveDate>,
+    pub(crate) schedule_item_form_open: bool,
+    pub(crate) scheduling_item: bool,
+    pub(crate) schedule_item_error: Option<SharedString>,
+    schedule_item_select: Entity<CalendarEntrySelectState>,
     pub(crate) selected_entry_id: Option<i64>,
     pub(crate) selected_reminder_id: Option<i64>,
     pub(crate) new_reminder_date: Option<String>,
@@ -295,6 +299,12 @@ impl CalendarPanelState {
             recurrence_on_schedule: false,
             recurrence_form_open: false,
             selected_date: None,
+            schedule_item_form_open: false,
+            scheduling_item: false,
+            schedule_item_error: None,
+            schedule_item_select: cx.new(|cx| {
+                SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+            }),
             selected_entry_id: None,
             selected_reminder_id: None,
             new_reminder_date: None,
@@ -309,14 +319,28 @@ impl CalendarPanelState {
 
 impl CalendarWorkspace {
     fn calendar_entry_options(&self) -> Vec<CalendarEntryOption> {
+        self.calendar_entry_options_where(|_| true)
+    }
+
+    fn unscheduled_entry_options(&self) -> Vec<CalendarEntryOption> {
+        self.calendar_entry_options_where(|entry| entry.due_on.is_none())
+    }
+
+    fn calendar_entry_options_where(
+        &self,
+        include: impl Fn(&CalendarListEntry) -> bool,
+    ) -> Vec<CalendarEntryOption> {
         self.lists
             .iter()
             .flat_map(|list| {
-                list.entries.iter().map(|entry| CalendarEntryOption {
-                    entry_id: i64::from(entry.id),
-                    entry_title: entry.title.clone().into(),
-                    list_title: list.title.clone().into(),
-                })
+                list.entries
+                    .iter()
+                    .filter(|entry| include(entry))
+                    .map(|entry| CalendarEntryOption {
+                        entry_id: i64::from(entry.id),
+                        entry_title: entry.title.clone().into(),
+                        list_title: list.title.clone().into(),
+                    })
             })
             .collect()
     }
@@ -354,6 +378,34 @@ impl CalendarWorkspace {
         });
     }
 
+    fn sync_schedule_item_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = self.unscheduled_entry_options();
+        let selected_entry_id = self
+            .state
+            .schedule_item_select
+            .read(cx)
+            .selected_value()
+            .copied()
+            .filter(|entry_id| options.iter().any(|option| option.entry_id == *entry_id));
+        let picker = self.state.schedule_item_select.clone();
+        picker.update(cx, |picker, cx| {
+            picker.set_items(SearchableVec::new(options), window, cx);
+            if let Some(entry_id) = selected_entry_id {
+                picker.set_selected_value(&entry_id, window, cx);
+            } else {
+                picker.set_selected_index(None, window, cx);
+            }
+        });
+    }
+
+    fn close_schedule_item_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.schedule_item_form_open = false;
+        self.state.schedule_item_error = None;
+        self.state
+            .schedule_item_select
+            .update(cx, |picker, cx| picker.set_selected_index(None, window, cx));
+    }
+
     fn clear_recurrence_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.recurrence_error = None;
         self.state
@@ -373,6 +425,7 @@ impl CalendarWorkspace {
     }
 
     fn open_recurrence_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_schedule_item_form(window, cx);
         self.state.recurrence_error = None;
         self.state.recurrence_form_open = true;
         self.sync_recurrence_entry_picker(window, cx);
@@ -394,6 +447,7 @@ impl CalendarWorkspace {
         else {
             return;
         };
+        self.close_schedule_item_form(window, cx);
         if let std::collections::hash_map::Entry::Vacant(draft_entry) = self.drafts.entry(entry_id)
         {
             let title = cx.new(|cx| InputState::new(window, cx).default_value(entry.title.clone()));
@@ -466,6 +520,7 @@ impl CalendarWorkspace {
         self.state.selected_reminder_id = None;
         self.state.new_reminder_date = None;
         self.state.reminder_error = None;
+        self.state.schedule_item_error = None;
         if month_changed {
             self.state.month = month;
             self.load_calendar(self.board_id, window, cx);
@@ -666,6 +721,7 @@ impl CalendarWorkspace {
                         this.state.error = None;
                         if lists_changed {
                             this.sync_recurrence_entry_picker(window, cx);
+                            this.sync_schedule_item_picker(window, cx);
                         }
                         if board_changed && let Some(board_id) = board_id {
                             cx.emit(CalendarWorkspaceEvent::Committed(board_id));
@@ -695,6 +751,7 @@ impl CalendarWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_schedule_item_form(window, cx);
         self.state.month = shift_month(self.state.month, delta);
         self.state.selected_date = None;
         self.state.selected_entry_id = None;
@@ -851,49 +908,7 @@ impl CalendarWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let owning_board_id = self
-            .state
-            .entries
-            .iter()
-            .find(|entry| entry.entry_id == entry_id)
-            .and_then(|entry| u32::try_from(entry.board_id).ok())
-            .or(self.board_id);
-
-        let calendar_board_id = self.board_id;
-        self.state.loading = true;
-        self.state.error = None;
-
-        let task =
-            self.service
-                .reschedule_entry(cx.background_executor().clone(), entry_id, due_on);
-
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            this.update_in(cx, |this, window, cx| {
-                if this.board_id != calendar_board_id {
-                    return;
-                }
-                match result {
-                    Ok(Ok(())) => {
-                        if let Some(board_id) = owning_board_id {
-                            cx.emit(CalendarWorkspaceEvent::Committed(board_id));
-                        }
-                        this.load_calendar(calendar_board_id, window, cx);
-                    }
-                    Ok(Err(error)) => {
-                        this.state.loading = false;
-                        this.state.error = Some(error.to_string().into());
-                    }
-                    Err(error) => {
-                        this.state.loading = false;
-                        this.state.error = Some(error.to_string().into());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.persist_entry_schedule(entry_id, due_on, None, window, cx);
     }
 }
 
@@ -995,11 +1010,22 @@ impl CalendarWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let state = CalendarPanelState::new(window, cx);
+        cx.subscribe(
+            &state.schedule_item_select,
+            |this, _, event: &SelectEvent<SearchableVec<CalendarEntryOption>>, cx| {
+                if matches!(event, SelectEvent::Confirm(_)) {
+                    this.state.schedule_item_error = None;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         Self {
             board_id,
             service,
             lists: Vec::new(),
-            state: CalendarPanelState::new(window, cx),
+            state,
             drafts: HashMap::new(),
             load_revision: 0,
             route_narrow: [false; 3],
@@ -1027,12 +1053,128 @@ impl CalendarWorkspace {
         self.board_id.is_some()
     }
 
+    pub(crate) fn toggle_schedule_item_form(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_board_calendar() {
+            return;
+        }
+        if self.state.schedule_item_form_open {
+            self.close_schedule_item_form(window, cx);
+        } else {
+            self.sync_schedule_item_picker(window, cx);
+            self.state.schedule_item_error = None;
+            self.state.schedule_item_form_open = true;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn schedule_selected_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.scheduling_item {
+            return;
+        }
+        let Some(date) = self.state.selected_date else {
+            return;
+        };
+        let Some(entry_id) = self
+            .state
+            .schedule_item_select
+            .read(cx)
+            .selected_value()
+            .copied()
+        else {
+            self.state.schedule_item_error = Some(if self.unscheduled_entry_options().is_empty() {
+                "There are no unscheduled items on this board".into()
+            } else {
+                "Choose an item to schedule".into()
+            });
+            cx.notify();
+            return;
+        };
+        self.persist_entry_schedule(entry_id, date.to_string(), Some(date), window, cx);
+    }
+
+    fn persist_entry_schedule(
+        &mut self,
+        entry_id: i64,
+        due_on: String,
+        close_form_for: Option<NaiveDate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owning_board_id = self
+            .state
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == entry_id)
+            .and_then(|entry| u32::try_from(entry.board_id).ok())
+            .or(self.board_id);
+
+        let calendar_board_id = self.board_id;
+        self.state.loading = true;
+        self.state.error = None;
+        if close_form_for.is_some() {
+            self.state.scheduling_item = true;
+            self.state.schedule_item_error = None;
+        }
+
+        let task =
+            self.service
+                .reschedule_entry(cx.background_executor().clone(), entry_id, due_on);
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match task.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            this.update_in(cx, |this, window, cx| {
+                if this.board_id != calendar_board_id {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if let Some(date) = close_form_for {
+                            this.state.scheduling_item = false;
+                            if this.state.selected_date == Some(date) {
+                                this.state.schedule_item_form_open = false;
+                                this.state.schedule_item_error = None;
+                                this.state.schedule_item_select.update(cx, |picker, cx| {
+                                    picker.set_selected_index(None, window, cx)
+                                });
+                            }
+                        }
+                        if let Some(board_id) = owning_board_id {
+                            cx.emit(CalendarWorkspaceEvent::Committed(board_id));
+                        }
+                        this.load_calendar(calendar_board_id, window, cx);
+                    }
+                    Err(error) => {
+                        this.state.loading = false;
+                        if close_form_for.is_some() {
+                            this.state.scheduling_item = false;
+                            this.state.schedule_item_error = Some(error.into());
+                        } else {
+                            this.state.error = Some(error.into());
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn create_calendar_reminder(
         &mut self,
         date: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_schedule_item_form(window, cx);
         self.state.selected_date = NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok();
         self.state.selected_entry_id = None;
         self.state.selected_reminder_id = None;
@@ -1077,6 +1219,7 @@ impl CalendarWorkspace {
         else {
             return;
         };
+        self.close_schedule_item_form(window, cx);
         self.state.selected_date = NaiveDate::parse_from_str(&reminder.date, "%Y-%m-%d").ok();
         self.state.selected_entry_id = None;
         self.state.selected_reminder_id = Some(reminder_id);
