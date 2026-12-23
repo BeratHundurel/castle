@@ -787,7 +787,6 @@ fn render_image_body(
                 }
                 let ticks = match event.delta {
                     ScrollDelta::Lines(lines) => lines.y,
-                    ScrollDelta::Pages(pages) => pages.y,
                     ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / 20.0,
                 }
                 .clamp(-1.0, 1.0);

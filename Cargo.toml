@@ -29,7 +29,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+gpui-kit = "1.1.0"
 pulldown-cmark = "0.12.2"
 printpdf = "0.12.8"
 url = "2.5.8"
@@ -58,8 +58,8 @@ debug = "limited"
 split-debuginfo = "unpacked"
 
 [profile.dev.package]
-gpui-fast = { opt-level = 3 }
-gpui-fast-platform = { opt-level = 3 }
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
 
 [profile.release]
 opt-level = 3
