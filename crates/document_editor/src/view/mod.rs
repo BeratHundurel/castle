@@ -314,7 +314,7 @@ impl Render for DocumentEditorView {
                             ),
                     ),
             )
-            .children(status_line_visible.then(|| self.render_status_bar(cx)))
+            .children(status_line_visible.then(|| self.render_status_bar(window, cx)))
             .children((!status_line_visible && !self.zen.enabled).then(|| {
                 h_flex()
                     .id("document-view-controls")
@@ -679,14 +679,6 @@ fn status_file_name(file_name: &str, kind: DocumentKind) -> String {
     }
 
     file_name.to_string()
-}
-
-fn status_metric(icon: IconName, label: String) -> impl IntoElement {
-    h_flex()
-        .items_center()
-        .gap_1()
-        .child(Icon::new(icon).xsmall())
-        .child(label)
 }
 
 fn source_horizontal_padding(source_width: Pixels) -> Pixels {

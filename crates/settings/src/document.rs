@@ -473,6 +473,11 @@ const SETTINGS_SCHEMA: &[SettingDefinition] = &[
         kind: SettingValueKind::Boolean,
     },
     SettingDefinition {
+        name: "editor_status_line_items",
+        detail: "Items shown in the editor status line",
+        kind: SettingValueKind::Text,
+    },
+    SettingDefinition {
         name: "editor_line_numbers",
         detail: "Show editor line numbers",
         kind: SettingValueKind::Boolean,

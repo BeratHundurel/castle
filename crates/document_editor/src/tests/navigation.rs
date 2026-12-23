@@ -13,7 +13,7 @@ use settings::AppSettings;
 use test_support::fixtures::EDITING;
 
 use crate::{
-    DocumentEditorView, EditorMode,
+    DocumentEditorView, EditorMode, SaveState,
     action::{OutlineClose, OutlineNext, OutlineOpen, SaveDocumentFile},
 };
 
@@ -88,6 +88,66 @@ fn export_menu_remains_available_across_status_and_zen_modes(cx: &mut gpui_kit::
                 vec![workspace::DocumentExportAction::Markdown; 4]
             );
             drop(subscription);
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn status_line_items_can_be_customized(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    use settings::StatusLineItem;
+
+    with_editor(
+        cx,
+        "# Status line",
+        EditorMode::Source,
+        |_, _| {},
+        |view, cx| {
+            cx.update(|_, cx| AppSettings::set_editor_status_line_visible(true, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert!(window.find("toggle-zen-mode").visible());
+                window.click("customize-status-line", cx);
+                // Item 0 is the menu label; Export is the tenth item after it.
+                window
+                    .within("dropdown-menu:Name(\"customize-status-line\")")
+                    .within("popup-menu")
+                    .click(10usize, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(!AppSettings::status_line_item_visible(
+                    StatusLineItem::Export,
+                    cx
+                ));
+                window.render_frame(cx);
+                assert!(window.try_find("document-export").is_none());
+                assert!(window.find("toggle-zen-mode").visible());
+
+                for item in StatusLineItem::ALL {
+                    AppSettings::set_status_line_item_visible(item, false, cx);
+                }
+                window.render_frame(cx);
+                assert!(
+                    window.find("customize-status-line").visible(),
+                    "an empty status line must still offer a way back"
+                );
+            });
+            assert!(cx.debug_bounds("document-save-state").is_none());
+
+            view.update(cx, |view, cx| {
+                view.persistence.save_state = SaveState::Error("disk full".into());
+                cx.notify();
+            });
+            draw(cx);
+            assert!(cx.debug_bounds("document-save-state").is_some());
+
+            cx.update(|window, cx| {
+                AppSettings::reset_status_line_items(cx);
+                window.render_frame(cx);
+                assert!(window.find("document-export").visible());
+            });
         },
     );
 }

@@ -23,7 +23,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use crate::{
     AppSettings, DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS, DEFAULT_AUTOMATIC_BACKUP_RETENTION,
     DEFAULT_AUTOMATIC_BACKUPS_ENABLED, DEFAULT_QUICK_CAPTURE_SHORTCUT, DEFAULT_TRAY_SHORTCUT,
-    ShortcutReference, scrollbar_show_key,
+    ShortcutReference, StatusLineItem, scrollbar_show_key,
 };
 
 const SETTINGS_DIALOG_WIDTH: f32 = 960.0;
@@ -862,7 +862,7 @@ fn setting_pages(settings: Entity<SettingsView>, cx: &mut App) -> Vec<SettingPag
                     .default_value(true),
                 )
                 .description(
-                    "Show file, document type, save state, and statistics below document editors.",
+                    "Show document details and controls below document editors. Choose its items under Status Line Items.",
                 ),
                 SettingItem::new(
                     "Line Numbers",
@@ -928,6 +928,7 @@ fn setting_pages(settings: Entity<SettingsView>, cx: &mut App) -> Vec<SettingPag
                     "Time in seconds to wait after typing before auto-saving documents.",
                 ),
             ]))
+            .group(status_line_items_group())
             .group(SettingGroup::new().title("Markdown").items(vec![
                 SettingItem::new(
                     "Preview Font Size",
@@ -1281,6 +1282,24 @@ fn font_options(cx: &App) -> Vec<PickerOption> {
             PickerOption::new(font_name, label)
         })
         .collect()
+}
+
+fn status_line_items_group() -> SettingGroup {
+    SettingGroup::new()
+        .title("Status Line Items")
+        .items(StatusLineItem::ALL.map(|item| {
+            SettingItem::new(
+                item.label(),
+                SettingField::switch(
+                    move |cx: &App| AppSettings::status_line_item_visible(item, cx),
+                    move |visible, cx: &mut App| {
+                        AppSettings::set_status_line_item_visible(item, visible, cx);
+                    },
+                )
+                .default_value(item.default_visible()),
+            )
+            .description(item.description())
+        }))
 }
 
 fn searchable_select_field(

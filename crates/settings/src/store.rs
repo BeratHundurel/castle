@@ -9,6 +9,7 @@ use gpui_kit::{App, Global, SharedString, px};
 use serde::{Deserialize, Serialize};
 
 use crate::persistence::{SettingsPersistence, SettingsWriteRequest};
+use crate::status_line::{StatusLineItem, StatusLineItems};
 
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const DEFAULT_THEME_NAME: &str = "Sick";
@@ -101,6 +102,7 @@ pub(crate) struct StoredSettings {
     markdown_editor_mode: String,
     #[serde(alias = "markdown_status_line_visible")]
     editor_status_line_visible: bool,
+    editor_status_line_items: StatusLineItems,
     #[serde(alias = "markdown_line_numbers")]
     editor_line_numbers: bool,
     #[serde(alias = "markdown_soft_wrap")]
@@ -140,6 +142,7 @@ impl Default for StoredSettings {
             markdown_preview_font_size: DEFAULT_MARKDOWN_PREVIEW_FONT_SIZE,
             markdown_editor_mode: DEFAULT_MARKDOWN_EDITOR_MODE.to_string(),
             editor_status_line_visible: DEFAULT_EDITOR_STATUS_LINE_VISIBLE,
+            editor_status_line_items: StatusLineItems::default(),
             editor_line_numbers: DEFAULT_EDITOR_LINE_NUMBERS,
             editor_soft_wrap: DEFAULT_EDITOR_SOFT_WRAP,
             editor_vim_mode: DEFAULT_EDITOR_VIM_MODE,
@@ -409,6 +412,13 @@ impl AppSettings {
         cx.global::<Self>().values.editor_status_line_visible
     }
 
+    pub fn status_line_item_visible(item: StatusLineItem, cx: &App) -> bool {
+        cx.global::<Self>()
+            .values
+            .editor_status_line_items
+            .is_visible(item)
+    }
+
     pub fn editor_soft_wrap(cx: &App) -> bool {
         cx.global::<Self>().values.editor_soft_wrap
     }
@@ -434,6 +444,23 @@ impl AppSettings {
     pub fn set_editor_status_line_visible(visible: bool, cx: &mut App) {
         Self::update(cx, |settings| {
             settings.values.editor_status_line_visible = visible;
+        });
+        cx.refresh_windows();
+    }
+
+    pub fn set_status_line_item_visible(item: StatusLineItem, visible: bool, cx: &mut App) {
+        Self::update(cx, |settings| {
+            settings
+                .values
+                .editor_status_line_items
+                .set_visible(item, visible);
+        });
+        cx.refresh_windows();
+    }
+
+    pub fn reset_status_line_items(cx: &mut App) {
+        Self::update(cx, |settings| {
+            settings.values.editor_status_line_items = StatusLineItems::default();
         });
         cx.refresh_windows();
     }
@@ -656,6 +683,7 @@ impl StoredSettings {
         self.font_family = normalize_font_family(&self.font_family, DEFAULT_FONT_FAMILY);
         self.font_size = self.font_size.clamp(12.0, 20.0);
         self.radius = self.radius.clamp(0.0, 12.0);
+        self.editor_status_line_items.normalize();
         self.sidebar_width = self
             .sidebar_width
             .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);

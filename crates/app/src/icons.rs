@@ -1,7 +1,17 @@
 use gpui_kit::{AssetSource, SharedString};
 use std::borrow::Cow;
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Repeat]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        AlignVerticalJustifyCenter,
+        Columns2,
+        Focus,
+        PenLine,
+        Repeat,
+        TableOfContents,
+    ]
+);
 
 pub struct CastleAssets;
 
