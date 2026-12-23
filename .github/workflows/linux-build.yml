@@ -1,0 +1,67 @@
+name: Linux build
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Linux x86_64 package
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install GPUI and tray system dependencies
+        run: bash scripts/install-linux-build-deps.sh
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-build-x86_64
+          cache-workspace-crates: true
+
+      - name: Build Castle and MCP
+        run: cargo build --locked --release --package app --package castle-mcp
+
+      - name: Check shared library dependencies
+        shell: bash
+        run: |
+          for binary in castle castle-mcp; do
+            missing="$(ldd "target/release/${binary}" | grep 'not found' || true)"
+            if [[ -n "$missing" ]]; then
+              echo "Missing shared libraries for ${binary}:" >&2
+              echo "$missing" >&2
+              exit 1
+            fi
+          done
+
+      - name: Package Linux archive
+        shell: bash
+        run: |
+          package='castle'
+          mkdir -p "dist/${package}"
+          install -m 0755 target/release/castle "dist/${package}/castle"
+          install -m 0755 target/release/castle-mcp "dist/${package}/castle-mcp"
+          install -m 0644 LICENSE "dist/${package}/LICENSE"
+          install -m 0644 packaging/linux/README.txt "dist/${package}/README.txt"
+          tar -czf 'dist/castle-linux-x64.tar.gz' -C dist "${package}"
+
+      - name: Upload Linux artifact for desktop testing
+        uses: actions/upload-artifact@v7
+        with:
+          name: castle-linux-x86_64-${{ github.sha }}
+          path: dist/*.tar.gz
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error

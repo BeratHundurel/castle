@@ -24,7 +24,7 @@
           <File
                         Id="CastleExe"
                         Source="$(SourceExe)"
-                        Name="Castle.exe"
+                        Name="castle.exe"
                         KeyPath="yes"
                     >
             <Shortcut
@@ -48,7 +48,7 @@
           <File
                         Id="CastleMcpExe"
                         Source="$(SourceMcpExe)"
-                        Name="Castle-MCP.exe"
+                        Name="castle-mcp.exe"
                         KeyPath="yes"
                     />
         </Component>

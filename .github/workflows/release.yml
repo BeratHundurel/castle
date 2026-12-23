@@ -119,7 +119,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: x86_64
+          - arch: x64
             runner: windows-2022
             target: x86_64-pc-windows-msvc
             wix_arch: x64
@@ -156,7 +156,7 @@ jobs:
       - name: Install WiX UI extension
         run: .\.wix\wix.exe extension add --global WixToolset.UI.wixext/5.0.2
 
-      - name: Package executable and installer
+      - name: Package portable archives and installer
         shell: pwsh
         run: |
           $version = '${{ needs.metadata.outputs.version }}'
@@ -166,12 +166,9 @@ jobs:
           $sourceIcon = (Resolve-Path 'crates/app/assets/icon/castle.ico').Path
           $sourceLicenseRtf = (Resolve-Path 'installer/License.rtf').Path
           $dist = New-Item -ItemType Directory -Force dist
-          $portableExe = Join-Path $dist "Castle-$version-windows-$arch.exe"
-          $portableMcpExe = Join-Path $dist "Castle-MCP-$version-windows-$arch.exe"
-          $installer = Join-Path $dist "Castle-$version-windows-$arch.msi"
+          $installer = Join-Path $dist "castle-setup-$arch.msi"
 
-          Copy-Item -LiteralPath $sourceExe -Destination $portableExe
-          Copy-Item -LiteralPath $sourceMcpExe -Destination $portableMcpExe
+          ./scripts/package-windows-portable.ps1 -SourceExe $sourceExe -SourceMcpExe $sourceMcpExe -Architecture $arch -Destination $dist.FullName
           .\.wix\wix.exe build installer/Castle.wxs `
             -ext WixToolset.UI.wixext `
             -arch '${{ matrix.wix_arch }}' `
@@ -187,14 +184,71 @@ jobs:
       - name: Upload architecture artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: Castle-${{ needs.metadata.outputs.version }}-windows-${{ matrix.arch }}
+          name: castle-windows-${{ matrix.arch }}
           path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64
+    needs: metadata
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.metadata.outputs.tag }}
+
+      - name: Install GPUI and tray system dependencies
+        run: bash scripts/install-linux-build-deps.sh
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-x86_64
+          cache-workspace-crates: true
+
+      - name: Build Castle and MCP
+        run: cargo build --locked --release --package app --package castle-mcp
+
+      - name: Check shared library dependencies
+        shell: bash
+        run: |
+          for binary in castle castle-mcp; do
+            missing="$(ldd "target/release/${binary}" | grep 'not found' || true)"
+            if [[ -n "$missing" ]]; then
+              echo "Missing shared libraries for ${binary}:" >&2
+              echo "$missing" >&2
+              exit 1
+            fi
+          done
+
+      - name: Package Linux archive
+        shell: bash
+        run: |
+          package='castle'
+          mkdir -p "dist/${package}"
+          install -m 0755 target/release/castle "dist/${package}/castle"
+          install -m 0755 target/release/castle-mcp "dist/${package}/castle-mcp"
+          install -m 0644 LICENSE "dist/${package}/LICENSE"
+          install -m 0644 packaging/linux/README.txt "dist/${package}/README.txt"
+
+          tar -czf 'dist/castle-linux-x64.tar.gz' -C dist "${package}"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: castle-linux-x64
+          path: dist/*.tar.gz
           compression-level: 0
           if-no-files-found: error
 
   publish:
     name: Publish GitHub release
-    needs: [metadata, architecture, build]
+    needs: [metadata, architecture, build, linux]
     runs-on: windows-2022
     permissions:
       contents: write
@@ -202,7 +256,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: Castle-*
+          pattern: castle-*
           path: release
           merge-multiple: true
 
@@ -215,7 +269,7 @@ jobs:
               $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
               "$hash  $($_.Name)"
             }
-          $checksums | Set-Content release/SHA256SUMS.txt -Encoding utf8
+          $checksums | Set-Content release/sha256sums.txt -Encoding utf8
 
       - name: Create or update GitHub release
         shell: pwsh
