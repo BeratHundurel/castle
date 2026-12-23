@@ -612,6 +612,7 @@ impl AppShell {
                             }
                         }
                     }
+                    this.load_home_if_active(window, cx);
                 }
                 BoardViewEvent::CreateLinkedNote {
                     item,
@@ -756,14 +757,18 @@ impl AppShell {
         let trash_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search Trash..."));
 
-        cx.subscribe(&title_input, |this, input, event: &InputEvent, cx| {
-            if !matches!(event, InputEvent::Change) || this.suppress_title_event {
-                return;
-            }
+        cx.subscribe_in(
+            &title_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change) || this.suppress_title_event {
+                    return;
+                }
 
-            let title = input.read(cx).text().to_string();
-            this.rename_active_tab(title, cx);
-        })
+                let title = input.read(cx).text().to_string();
+                this.rename_active_tab(title, window, cx);
+            },
+        )
         .detach();
 
         cx.subscribe(

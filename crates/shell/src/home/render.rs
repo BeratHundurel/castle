@@ -11,7 +11,42 @@ fn planner_empty_line(copy: &'static str, cx: &mut Context<AppShell>) -> gpui_ki
         .into_any_element()
 }
 
+fn loading_rows(
+    id: &'static str,
+    count: usize,
+    cx: &mut Context<AppShell>,
+) -> gpui_kit::AnyElement {
+    v_flex()
+        .gap_2()
+        .children((0..count).map(|index| {
+            div()
+                .id((id, index))
+                .h_16()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary.opacity(0.62))
+        }))
+        .into_any_element()
+}
+
 impl AppShell {
+    /// Stands in for a section until Home has data, so an unfinished load is
+    /// never presented as an empty workspace.
+    fn render_home_unloaded(
+        &self,
+        id: &'static str,
+        rows: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        if self.home.phase.has_content() {
+            return None;
+        }
+        Some(if self.home.phase.error().is_some() {
+            planner_empty_line("Not loaded.", cx)
+        } else {
+            loading_rows(id, rows, cx)
+        })
+    }
+
     pub(crate) fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_project = self.workspace.active_project_id.and_then(|id| {
             self.workspace
@@ -209,19 +244,6 @@ impl AppShell {
     }
 
     pub(crate) fn render_today(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        if self.home.phase.is_loading() && !self.home.phase.has_content() {
-            return v_flex()
-                .gap_2()
-                .children((0_usize..3).map(|index| {
-                    div()
-                        .id(("home-today-skeleton", index))
-                        .h(px(64.))
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().secondary.opacity(0.62))
-                }))
-                .into_any_element();
-        }
-
         if let Some(error) = self.home.phase.error() {
             return inline_retry(
                 error,
@@ -229,6 +251,10 @@ impl AppShell {
                 cx,
             )
             .into_any_element();
+        }
+
+        if let Some(unloaded) = self.render_home_unloaded("home-today-skeleton", 3, cx) {
+            return unloaded;
         }
 
         if self.home.data.today.is_empty() {
@@ -245,6 +271,10 @@ impl AppShell {
     }
 
     pub(crate) fn render_upcoming(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        if let Some(unloaded) = self.render_home_unloaded("home-upcoming-skeleton", 2, cx) {
+            return unloaded;
+        }
+
         if self.home.data.upcoming.is_empty() {
             return planner_empty_line("Nothing scheduled in the next seven days.", cx);
         }
@@ -259,6 +289,10 @@ impl AppShell {
     }
 
     pub(crate) fn render_unscheduled(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        if let Some(unloaded) = self.render_home_unloaded("home-unscheduled-skeleton", 2, cx) {
+            return unloaded;
+        }
+
         if self.home.data.unscheduled.is_empty() {
             return planner_empty_line("No open tasks without a date.", cx);
         }
@@ -473,6 +507,10 @@ impl AppShell {
         empty_copy: &'static str,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
+        if let Some(unloaded) = self.render_home_unloaded(id, 2, cx) {
+            return unloaded;
+        }
+
         if items.is_empty() {
             return div()
                 .id(id)

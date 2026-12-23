@@ -1821,9 +1821,9 @@ mod tests {
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
                 shell.open_note_tab(note_id, None, "Original".into(), window, cx);
-                shell.rename_active_tab("First".to_string(), cx);
-                shell.rename_active_tab("Second".to_string(), cx);
-                shell.rename_active_tab("Final title".to_string(), cx);
+                shell.rename_active_tab("First".to_string(), window, cx);
+                shell.rename_active_tab("Second".to_string(), window, cx);
+                shell.rename_active_tab("Final title".to_string(), window, cx);
             });
         });
         assert_eq!(
@@ -1866,9 +1866,9 @@ mod tests {
             assert!(shell.sidebar.read(cx).contains_note_named("Final title"));
         });
 
-        let flush = cx.update(|_, cx| {
+        let flush = cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
-                shell.rename_active_tab("Shutdown title".to_string(), cx);
+                shell.rename_active_tab("Shutdown title".to_string(), window, cx);
                 shell.flush_pending_workspace_title_saves(cx)
             })
         });

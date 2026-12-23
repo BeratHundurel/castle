@@ -34,6 +34,7 @@ impl AppShell {
                             view.update(cx, |board, cx| board.reload_board(*board_id, cx));
                         }
                     }
+                    this.load_home_if_active(window, cx);
                 }
                 CalendarWorkspaceEvent::ReminderCommitted => this.load_home_if_active(window, cx),
             },
@@ -688,6 +689,7 @@ impl AppShell {
         self.sync_title_input(window, cx);
         self.focus_handle.focus(window, cx);
         self.persist_tab_session(cx);
+        self.load_home_if_active(window, cx);
         cx.notify();
     }
 
@@ -726,7 +728,12 @@ impl AppShell {
         self.suppress_title_event = false;
     }
 
-    pub(super) fn rename_active_tab(&mut self, title: String, cx: &mut Context<Self>) {
+    pub(super) fn rename_active_tab(
+        &mut self,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let title = title.trim();
         if title.is_empty() {
             return;
@@ -752,7 +759,7 @@ impl AppShell {
         };
 
         if let Some(target) = target {
-            self.schedule_workspace_title_save(target, title.to_string(), cx);
+            self.schedule_workspace_title_save(target, title.to_string(), window, cx);
         }
 
         self.persist_tab_session(cx);
@@ -763,6 +770,7 @@ impl AppShell {
         &mut self,
         target: WorkspaceTitleTarget,
         title: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let generation = self
@@ -782,7 +790,7 @@ impl AppShell {
         let db = app_runtime.store();
         let save_lock = self.workspace.title_save_lock.clone();
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(250))
                 .await;
@@ -805,7 +813,7 @@ impl AppShell {
                 })
                 .await;
 
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if this
                     .workspace
                     .pending_title_saves
@@ -834,6 +842,7 @@ impl AppShell {
                             });
                         }
                         this.refresh_workspace(cx);
+                        this.load_home_if_active(window, cx);
                     }
                     Ok(Err(err)) => {
                         eprintln!("Failed to save workspace title: {err}");
@@ -1249,6 +1258,132 @@ mod restore_tests {
             assert_eq!(recent_ids, HashSet::from([opened_note_id, board_id]));
             assert_eq!(shell.home.data.pinned[0].id, pinned_note_id);
         });
+    }
+
+    #[gpui_kit::test]
+    fn home_refreshes_when_edits_commit_after_it_was_opened(cx: &mut TestAppContext) {
+        fn wait_for_unscheduled(
+            shell: &Entity<AppShell>,
+            cx: &mut gpui_kit::VisualTestContext,
+            expected: usize,
+        ) {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if shell.read_with(cx, |shell, _| {
+                    matches!(shell.home.phase, LoadPhase::Ready)
+                        && shell.home.data.unscheduled.len() == expected
+                }) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("Home should show {expected} unscheduled tasks");
+        }
+
+        let tokio = tokio::runtime::Runtime::new().expect("Tokio runtime");
+        let _runtime_guard = tokio.enter();
+        cx.executor().allow_parking();
+        let (db, board_id, list_id) = tokio.block_on(async {
+            let mut options = ConnectOptions::new("sqlite::memory:");
+            options.max_connections(1).min_connections(1);
+            let db = Database::connect(options).await.expect("test database");
+            Migrator::up(&db, None).await.expect("database migrations");
+            let board = board::ActiveModel {
+                title: Set("Board".to_string()),
+                project_id: Set(None),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .expect("board");
+            let list = card::ActiveModel {
+                title: Set("Backlog".to_string()),
+                board_id: Set(board.id),
+                position: Set(0),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .expect("board list");
+            (db, board.id as u32, list.id)
+        });
+        let add_task = |title: &str| {
+            tokio
+                .block_on(
+                    entry::ActiveModel {
+                        title: Set(title.to_string()),
+                        description: Set(String::new()),
+                        card_id: Set(list_id),
+                        position: Set(0),
+                        ..Default::default()
+                    }
+                    .insert(&db),
+                )
+                .expect("task");
+        };
+
+        let settings_dir = tempfile::tempdir().expect("settings directory");
+        let mut shell = None;
+        cx.update(|cx| {
+            cx.set_global(gpui_kit::component::Theme::default());
+            gpui_kit::init(cx);
+            cx.set_global(AppSettings::load(settings_dir.path()));
+            AppSettings::set_tab_session(
+                TabSession {
+                    tabs: vec![StoredTab::Trash],
+                    active_tab_index: 0,
+                    active_project_id: None,
+                },
+                cx,
+            );
+            cx.set_global(AppRuntime::new(db.clone(), PathBuf::new()));
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = AppShell::view(window, test_shell_integration(), cx);
+            shell = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let shell = shell.expect("shell");
+        let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+
+        add_task("Before Home opened");
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| shell.close_all_tabs(window, cx));
+        });
+        wait_for_unscheduled(&shell, &mut cx, 1);
+
+        let board = cx.update(|window, cx| {
+            let board = BoardView::view(window, cx);
+            shell.update(cx, |_, cx| AppShell::observe_board_view(&board, window, cx));
+            board
+        });
+        add_task("Committed while Home is showing");
+        cx.update(|_, cx| {
+            board.update(cx, |_, cx| {
+                cx.emit(BoardViewEvent::DataCommitted {
+                    board_id,
+                    links_changed: false,
+                });
+            });
+        });
+        wait_for_unscheduled(&shell, &mut cx, 2);
+
+        let calendar = cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                let OpenTabKind::Calendar { workspace, .. } = shell.create_calendar_tab(window, cx)
+                else {
+                    panic!("calendar tab should be created");
+                };
+                workspace
+            })
+        });
+        add_task("Committed from the calendar");
+        cx.update(|_, cx| {
+            calendar.update(cx, |_, cx| {
+                cx.emit(CalendarWorkspaceEvent::Committed(board_id));
+            });
+        });
+        wait_for_unscheduled(&shell, &mut cx, 3);
     }
 
     #[gpui_kit::test]
