@@ -429,7 +429,7 @@ window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
 });
 
 // Scroll
-window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
     // Handle scroll
 });
 ```

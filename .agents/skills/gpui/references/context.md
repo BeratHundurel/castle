@@ -43,10 +43,11 @@ fn main() {
         // Create entities
         let entity = cx.new(|cx| MyState::default());
 
-        // Open windows
-        cx.open_window(WindowOptions::default(), |window, cx| {
-            cx.new(|cx| Root::new(view, window, cx))
-        });
+        // Open windows: Kit mounts the Root; opening is asynchronous.
+        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+            cx.new(|cx| MyView::new(cx))
+        })
+        .detach_and_log_err(cx);
     });
 }
 ```

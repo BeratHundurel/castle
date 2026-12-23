@@ -508,7 +508,7 @@ impl Element for ComplexElement {
                 let total_height = layout_state.total_height;
                 let visible_height = bounds.size.height;
 
-                move |event: &ScrollWheelEvent, phase, window, cx| {
+                move |event: &ScrollEvent, phase, window, cx| {
                     if hitbox.is_hovered(window) && phase.bubble() {
                         // Update scroll offset
                         self.scroll_offset.y -= event.delta.y;

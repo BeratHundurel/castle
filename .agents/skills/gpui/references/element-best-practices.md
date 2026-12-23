@@ -389,10 +389,9 @@ mod tests {
 
     #[gpui_kit::test]
     fn test_element_layout(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let mut window = cx.open_window(Default::default(), |_, _| ()).unwrap();
-
-            window.update(cx, |window, cx| {
+        let window = cx.add_window(|_, _| gpui_kit::Empty);
+        window
+            .update(cx, |_, window, cx| {
                 let mut element = MyElement::new();
                 let (layout_id, layout_state) = element.request_layout(
                     None,
@@ -405,8 +404,8 @@ mod tests {
                 let bounds = window.layout_bounds(layout_id);
                 assert_eq!(bounds.size.width, px(200.));
                 assert_eq!(bounds.size.height, px(100.));
-            });
-        });
+            })
+            .expect("test window should be open");
     }
 }
 ```
@@ -418,12 +417,9 @@ Test that interactions work correctly:
 ```rust
 #[gpui_kit::test]
 fn test_element_click(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        let mut window = cx.open_window(Default::default(), |_, cx| {
-            cx.new(|_| MyElement::new())
-        }).unwrap();
-
-        window.update(cx, |window, cx| {
+    let window = cx.add_window(|_, _| MyElement::new());
+    window
+        .update(cx, |_, window, cx| {
             let view = window.root_view().unwrap();
 
             // Simulate click
@@ -436,8 +432,8 @@ fn test_element_click(cx: &mut TestAppContext) {
 
             // Assert element responded
             view.read(cx).assert_clicked();
-        });
-    });
+        })
+        .expect("test window should be open");
 }
 ```
 

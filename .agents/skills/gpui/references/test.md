@@ -68,17 +68,19 @@ fn test_entity_operations(cx: &mut TestAppContext) {
 
 #### VisualTestContext
 
+`App::open_window` and `gpui_kit::open_window` return a `Task` and need a
+`'static` builder. Tests use `TestAppContext::add_window` (display-sized) or
+`TestAppContext::open_window(size, ...)`; their builders return the root value
+from a `Context<V>`. Mount content in `gpui_kit::component::Root::new(view, window, cx)`
+when the test needs dialogs, sheets or notifications.
+
 `VisualTestContext` extends `TestAppContext` with window support:
 
 ```rust
 #[gpui_kit::test]
 fn test_with_window(cx: &mut TestAppContext) {
-    // Create window with component
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| {
-            cx.new(|cx| MyComponent::new(cx))
-        }).unwrap()
-    });
+    // Test windows open synchronously; the builder may borrow test locals.
+    let window = cx.add_window(|_, cx| MyComponent::new(cx));
 
     // Convert to visual context
     let mut cx = VisualTestContext::from_window(window.into(), cx);

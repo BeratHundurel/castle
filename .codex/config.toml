@@ -1,19 +1,19 @@
-# Keep development MCP access scoped to this trusted project.
-# The database lives under target/ and is intentionally separate from user data.
+# Agent testing only. Your debug app registers castle-development separately.
+# The database lives in the ignored .agent-data/ workspace, separate from user data.
 mcp_optional_startup_grace_ms = 15000
 
-[mcp_servers.castle]
+[mcp_servers.castle-agent-test]
 command = "pwsh"
 args = [
     "-NoProfile",
     "-File",
-    "scripts/launch-mcp.ps1",
+    "scripts/mcp/run-agent.ps1",
     "-Database",
-    "target/agent-data/castle.db",
+    ".agent-data/castle.db",
 ]
 cwd = "."
 enabled = true
 required = false
 startup_timeout_sec = 600
 tool_timeout_sec = 120
-default_tools_approval_mode = "writes"
+default_tools_approval_mode = "approve"

@@ -1,7 +1,13 @@
 /target
+/.agent-data/
 target/agent-data/
 *.db
+*.db-shm
+*.db-wal
 *.env
+**/backups/
 docs/
 notes
 /attachments/
+settings.json
+*.html

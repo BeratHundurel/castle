@@ -1,6 +1,7 @@
+#requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet("Binary", "Configured")]
+    [ValidateSet("Binary", "Agent")]
     [string]$Launcher = "Binary",
     [ValidateSet("debug", "release")]
     [string]$Profile = "debug",
@@ -13,8 +14,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$binaryPath = Join-Path $repoRoot (Join-Path (Join-Path "target/agent-data/mcp-build" $Profile) "castle-mcp.exe")
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
+$binaryPath = Join-Path $repoRoot ".agent-data/mcp-server/$Profile/castle-mcp.exe"
 $started = $false
 $process = $null
 $stderrTask = $null
@@ -93,7 +94,7 @@ function Stop-McpProcess
     $Process.StandardInput.Close()
     if (-not $Process.WaitForExit(3000))
     {
-        $Process.Kill()
+        $Process.Kill($true)
         $Process.WaitForExit(3000) | Out-Null
     }
 }
@@ -104,14 +105,14 @@ try
     {
         if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf))
         {
-            throw "Castle MCP binary was not found at '$binaryPath'. Run scripts\agent-bootstrap.ps1 first."
+            throw "Castle MCP binary was not found at '$binaryPath'. Run make mcp-agent-build first."
         }
         $executable = $binaryPath
         $arguments = "--database :memory:"
     } else
     {
         $executable = "pwsh"
-        $arguments = "-NoProfile -File scripts/launch-mcp.ps1 -Database :memory: -Profile $Profile"
+        $arguments = "-NoProfile -File scripts/mcp/run-agent.ps1 -Database :memory: -Profile $Profile"
     }
 
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -147,7 +148,7 @@ try
         }
     }
 
-    $initializeTimeout = if ($Launcher -eq "Configured")
+    $initializeTimeout = if ($Launcher -eq "Agent")
     { $StartupTimeoutMilliseconds
     } else
     { $TimeoutMilliseconds

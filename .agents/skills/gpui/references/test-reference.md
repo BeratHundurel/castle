@@ -74,11 +74,7 @@ actions!(my_app, [Increment, Decrement]);
 
 #[gpui_kit::test]
 fn test_action_dispatch(cx: &mut TestAppContext) {
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| {
-            cx.new(|cx| MyComponent::new(cx))
-        }).unwrap()
-    });
+    let window = cx.add_window(|_, cx| MyComponent::new(cx));
 
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let counter = window.root(&mut cx).unwrap();

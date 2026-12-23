@@ -675,7 +675,7 @@ impl Element for VirtualList {
             let hitbox = hitbox.clone();
             let total_height = self.item_height * self.item_count as f32;
 
-            move |event: &ScrollWheelEvent, phase, window, cx| {
+            move |event: &ScrollEvent, phase, window, cx| {
                 if hitbox.is_hovered(window) && phase.bubble() {
                     self.scroll_offset -= event.delta.y;
                     self.scroll_offset = self.scroll_offset

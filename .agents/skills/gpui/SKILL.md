@@ -3,14 +3,6 @@ name: gpui
 description: Build and maintain Castle's GPUI Kit UI, including component state, themes, overlays, actions, async tasks, entities, focus, layout, custom elements, and tests. Use for GPUI framework work and dependency migrations; use design for visual direction.
 ---
 
-## Castle Conventions
-
-- Prefer GPUI Kit semantic controls and shared `Action`s; one command implementation serves toolbar, menu, context menu, and shortcut.
-- Keep `render` declarative and side-effect-free: stable domain `ElementId`s, no per-frame retained entities/subscriptions/focus handles, `RenderOnce` for values and `Entity<T>` only for persistent behavior.
-- Use `cx.theme()` plus rem helpers; reserve raw colors, radii, and `px(...)` for token definitions, measured geometry, or platform boundaries. Make focus, keyboard, disabled, overlay, and accessibility explicit.
-- Model async as pending/success/failure, discard stale revisions, and never block the foreground executor: run SeaORM/SQLx on Tokio, apply results on the foreground executor.
-- Test the lowest proving layer (pure state/geometry, then context, then `VisualTestContext`), covering pointer and keyboard paths, identity, focus, disabled, and empty/loading/failure states.
-
 ## Navigation
 
 Load the relevant reference file based on the task:
