@@ -5,6 +5,7 @@ mod board_navigation;
 mod export;
 use board_navigation::{BoardNavigation, StorageCalendarService};
 mod home;
+mod mcp_setup;
 mod render;
 mod tabs;
 mod workspace;
@@ -16,7 +17,7 @@ pub use action::{
 };
 pub(crate) use action::{CloseAllTabsAction, CloseOtherTabsAction, CloseTabAction};
 use gpui_kit::component::{
-    ActiveTheme, IconName, Root, Sizable as _, TitleBar, WindowExt as _,
+    ActiveTheme, IconName, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     calendar::CalendarState,
     h_flex,
@@ -343,6 +344,8 @@ pub struct AppShell {
     pub(crate) focus_handle: FocusHandle,
     sidebar: Entity<SidebarView>,
     settings_view: Entity<SettingsView>,
+    agent_access: Arc<dyn AgentAccess>,
+    mcp_setup_task: Option<Task<()>>,
     shortcuts: ShortcutProvider,
     title_input: Entity<InputState>,
     command_palette: Entity<CommandPaletteView>,
@@ -401,7 +404,20 @@ impl AppShell {
         cx.subscribe_in(
             view,
             window,
-            |this, _, event: &DocumentEditorEvent, window, cx| match event {
+            |this, export_view, event: &DocumentEditorEvent, window, cx| {
+                match event {
+                DocumentEditorEvent::Export(action) => {
+                    if let Some(tab) = this.tabs.open_tabs.iter().find(|tab| {
+                        matches!(&tab.kind, OpenTabKind::Note { view, .. } if view == export_view)
+                    }) && let OpenTabKind::Note { note_id, .. } = &tab.kind {
+                        let target = export::ExportTarget::Note {
+                            note_id: *note_id,
+                            title: tab.title.to_string(),
+                            view: export_view.clone(),
+                        };
+                        this.start_document_export(target, *action, window, cx);
+                    }
+                }
                 DocumentEditorEvent::PathChanged => this.refresh_workspace(cx),
                 DocumentEditorEvent::Saved(note_id) => {
                     if !this.tabs.open_tabs.iter().any(|tab| {
@@ -464,6 +480,7 @@ impl AppShell {
                 DocumentEditorEvent::InsertBoardView { note_id } => {
                     this.open_insert_board_view_picker(*note_id, window, cx);
                 }
+            }
             },
         )
         .detach();
@@ -517,7 +534,19 @@ impl AppShell {
         cx.subscribe_in(
             view,
             window,
-            |this, loaded_view, event: &BoardViewEvent, window, cx| match event {
+            |this, loaded_view, event: &BoardViewEvent, window, cx| {
+                match event {
+                BoardViewEvent::Export(action) => {
+                    if let Some(tab) = this.tabs.open_tabs.iter().find(|tab| {
+                        matches!(&tab.kind, OpenTabKind::Board { view, .. } if view == loaded_view)
+                    }) {
+                        let target = export::ExportTarget::Board {
+                            title: tab.title.to_string(),
+                            view: loaded_view.clone(),
+                        };
+                        this.start_document_export(target, *action, window, cx);
+                    }
+                }
                 BoardViewEvent::Navigate(_) => {}
                 BoardViewEvent::LoadFinished(board_id) => {
                     loaded_view.update(cx, |board, cx| {
@@ -586,6 +615,7 @@ impl AppShell {
                 } => {
                     this.create_linked_note(*project_id, title.clone(), *item, window, cx);
                 }
+            }
             },
         )
         .detach();
@@ -627,6 +657,7 @@ impl AppShell {
                 CommandPaletteEvent::CloseAllTabs => this.close_all_tabs(window, cx),
                 CommandPaletteEvent::OpenSettings => this.open_settings(window, cx),
                 CommandPaletteEvent::OpenSettingsFile => this.open_settings_document(window, cx),
+                CommandPaletteEvent::SetupMcp => this.setup_mcp(window, cx),
                 CommandPaletteEvent::OpenCheatsheet => this.open_cheatsheet(window, cx),
                 CommandPaletteEvent::CreateCardFromSelection => {
                     if let Some(note_view) = this.active_note_view() {
@@ -1017,6 +1048,8 @@ impl AppShell {
             focus_handle: cx.focus_handle(),
             sidebar,
             settings_view: settings_view.clone(),
+            agent_access: integration._agent_access,
+            mcp_setup_task: None,
             shortcuts: integration.shortcuts,
             title_input,
             command_palette,

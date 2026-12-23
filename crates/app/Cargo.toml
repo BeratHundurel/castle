@@ -10,12 +10,15 @@ path = "src/main.rs"
 
 [dependencies]
 gpui-kit.workspace = true
-reqwest_client.workspace = true
+futures = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy"] }
 anyhow.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
+jsonc-parser = { version = "0.33.2", features = ["cst"] }
+tempfile = "3.23"
 image.workspace = true
 chrono.workspace = true
 notify = "8.2.0"
@@ -43,7 +46,6 @@ notify-rust = { version = "4.18.0", default-features = false, features = ["z"] }
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 storage = { path = "../storage", features = ["test-support"] }
-tempfile = "3.23"
 sea-orm.workspace = true
 migration = { path = "../migration" }
 entity = { path = "../entity" }

@@ -678,43 +678,39 @@ mod tests {
     struct EmptyView;
 
     impl Render for EmptyView {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .bg(cx.theme().background)
-                .children(Root::render_dialog_layer(window, cx))
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(cx.theme().background)
         }
     }
 
     #[gpui_kit::test]
     fn template_picker_footer_reaches_the_dialog_bottom(cx: &mut TestAppContext) {
         let mut picker = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
-            cx.open_window(Default::default(), |window, cx| {
-                let templates = storage::board::templates::built_in_templates();
-                let selected_key = templates[0].id.key();
-                let title_input = cx.new(|cx| InputState::new(window, cx).default_value("Board"));
-                picker = Some(cx.new(|_| BoardTemplatePicker {
-                    dialog_open: true,
-                    state: Some(BoardTemplatePickerState {
-                        project_id: None,
-                        project_name: None,
-                        title_input,
-                        templates,
-                        selected_key,
-                        loading_custom: false,
-                        creating: false,
-                        confirm_delete_template_id: None,
-                        deleting_template_id: None,
-                        error: None,
-                    }),
-                }));
-                let view = cx.new(|_| EmptyView);
-                cx.new(|cx| Root::new(view, window, cx))
-            })
-            .expect("template picker test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let templates = storage::board::templates::built_in_templates();
+            let selected_key = templates[0].id.key();
+            let title_input = cx.new(|cx| InputState::new(window, cx).default_value("Board"));
+            picker = Some(cx.new(|_| BoardTemplatePicker {
+                dialog_open: true,
+                state: Some(BoardTemplatePickerState {
+                    project_id: None,
+                    project_name: None,
+                    title_input,
+                    templates,
+                    selected_key,
+                    loading_custom: false,
+                    creating: false,
+                    confirm_delete_template_id: None,
+                    deleting_template_id: None,
+                    error: None,
+                }),
+            }));
+            let view = cx.new(|_| EmptyView);
+            Root::new(view, window, cx)
         });
         let picker = picker.expect("template picker should exist");
         let mut cx = VisualTestContext::from_window(window.into(), cx);

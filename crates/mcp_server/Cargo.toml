@@ -19,3 +19,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
+tokio = { workspace = true, features = ["process", "io-util", "time"] }

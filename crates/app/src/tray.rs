@@ -2,17 +2,20 @@ use std::{rc::Rc, time::Duration};
 
 use anyhow::{Context as _, Result};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
-use gpui_kit::{AnyWindowHandle, App, Global, WeakEntity, Window, WindowBounds, WindowHandle};
+use gpui_kit::{AnyWindowHandle, App, Context, Global, Task, WeakEntity, Window, WindowBounds};
 use raw_window_handle::RawWindowHandle;
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuId, MenuItem},
 };
 
-use quick_capture::{CaptureSavedHandler, QuickCaptureView, WindowVisibilityHandler};
+use quick_capture::{
+    CaptureSavedHandler, QuickCaptureView, QuickCaptureWindow, WindowVisibilityHandler,
+};
 use settings::AppSettings;
 use shell::{AppShell, TrayReleaseState};
 
+#[derive(Clone)]
 pub struct MainWindow {
     handle: AnyWindowHandle,
     shell: WeakEntity<AppShell>,
@@ -32,17 +35,64 @@ impl MainWindow {
     }
 }
 
-pub type MainWindowFactory = Rc<dyn Fn(Option<WindowBounds>, &mut App) -> Result<MainWindow>>;
+pub type MainWindowFactory = Rc<dyn Fn(Option<WindowBounds>, &mut App) -> Task<Result<MainWindow>>>;
+
+/// A tray-owned window. Windows open asynchronously, so `Opening` absorbs
+/// repeated requests instead of creating a second window.
+enum TrayWindow<W> {
+    Closed,
+    Opening { present: bool },
+    Open(W),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShowRequest<W> {
+    Pending,
+    Existing(W),
+    Open,
+}
+
+impl<W: Clone> TrayWindow<W> {
+    fn open(&self) -> Option<&W> {
+        match self {
+            Self::Open(window) => Some(window),
+            Self::Closed | Self::Opening { .. } => None,
+        }
+    }
+
+    fn request_show(&mut self) -> ShowRequest<W> {
+        match self {
+            Self::Opening { present } => {
+                *present = true;
+                ShowRequest::Pending
+            }
+            Self::Open(window) => ShowRequest::Existing(window.clone()),
+            Self::Closed => ShowRequest::Open,
+        }
+    }
+
+    fn begin_opening(&mut self, present: bool) {
+        *self = Self::Opening { present };
+    }
+
+    /// Stores the opened window and reports whether a show request arrived
+    /// while it was opening.
+    fn finish_opening(&mut self, window: Option<W>) -> bool {
+        let present = matches!(self, Self::Opening { present: true });
+        *self = window.map_or(Self::Closed, Self::Open);
+        present
+    }
+}
 
 struct TrayController {
-    main_window: Option<MainWindow>,
+    main_window: TrayWindow<MainWindow>,
     create_main_window: MainWindowFactory,
     hide_generation: u64,
     last_main_window_bounds: Option<WindowBounds>,
     main_window_visibility: tokio::sync::watch::Sender<bool>,
     hotkey_manager: GlobalHotKeyManager,
     hotkey: Option<HotKey>,
-    quick_capture_window: Option<WindowHandle<QuickCaptureView>>,
+    quick_capture_window: TrayWindow<QuickCaptureWindow>,
     quick_capture_hotkey: Option<HotKey>,
     capture_saved: CaptureSavedHandler,
     _tray_icon: TrayIcon,
@@ -67,7 +117,7 @@ enum TrayCommand {
 
 pub fn init(
     create_main_window: MainWindowFactory,
-    initial_window: Option<MainWindow>,
+    show_main_window_on_start: bool,
     main_window_visibility: tokio::sync::watch::Sender<bool>,
     cx: &mut App,
 ) -> Result<()> {
@@ -114,7 +164,7 @@ pub fn init(
         let main_window = cx
             .global::<TrayController>()
             .main_window
-            .as_ref()
+            .open()
             .map(|main_window| (main_window.handle(), main_window.shell()));
 
         if let Some((window_handle, shell)) = main_window {
@@ -128,25 +178,15 @@ pub fn init(
         }
     });
 
-    let set_window_visible: WindowVisibilityHandler = Rc::new(set_window_visible);
-
-    let quick_capture_window =
-        quick_capture::open_window(capture_saved.clone(), set_window_visible, cx)
-            .context("failed to prewarm quick capture window")?;
-
-    if let Some(window) = &initial_window {
-        install_main_window_close_handler(window, cx)?;
-    }
-
     cx.set_global(TrayController {
-        main_window: initial_window,
+        main_window: TrayWindow::Closed,
         create_main_window,
         hide_generation: 0,
         last_main_window_bounds: None,
         main_window_visibility,
         hotkey_manager,
         hotkey,
-        quick_capture_window: Some(quick_capture_window),
+        quick_capture_window: TrayWindow::Closed,
         quick_capture_hotkey,
         capture_saved,
         _tray_icon: tray_icon,
@@ -162,6 +202,11 @@ pub fn init(
         }
     })
     .detach();
+
+    if show_main_window_on_start {
+        show_main_window(cx);
+    }
+    open_quick_capture_window(false, cx);
 
     Ok(())
 }
@@ -266,16 +311,7 @@ fn handle_event(event: TrayEvent, cx: &mut App) {
 
     match command {
         Some(TrayCommand::ShowMainWindow) => show_main_window(cx),
-        Some(TrayCommand::ShowQuickCapture) => {
-            let (window, capture_saved) = {
-                let controller = cx.global::<TrayController>();
-                (
-                    controller.quick_capture_window,
-                    controller.capture_saved.clone(),
-                )
-            };
-            show_quick_capture(window, capture_saved, cx);
-        }
+        Some(TrayCommand::ShowQuickCapture) => show_quick_capture(cx),
         Some(TrayCommand::Quit) => cx.quit(),
         None => {}
     }
@@ -338,11 +374,11 @@ fn install_main_window_close_handler(main_window: &MainWindow, cx: &mut App) -> 
 }
 
 fn show_main_window(cx: &mut App) {
-    let existing = cx
-        .global::<TrayController>()
-        .main_window
-        .as_ref()
-        .map(|main_window| main_window.handle);
+    let existing = match cx.global_mut::<TrayController>().main_window.request_show() {
+        ShowRequest::Pending => return,
+        ShowRequest::Existing(main_window) => Some(main_window.handle),
+        ShowRequest::Open => None,
+    };
     if let Some(handle) = existing
         && handle
             .update(cx, |_, window, cx| {
@@ -365,9 +401,28 @@ fn show_main_window(cx: &mut App) {
             controller.last_main_window_bounds,
         )
     };
-    let Ok(main_window) = create(bounds, cx) else {
-        eprintln!("Failed to recreate Castle window");
-        return;
+    let request = create(bounds, cx);
+    cx.global_mut::<TrayController>()
+        .main_window
+        .begin_opening(true);
+    cx.spawn(async move |cx| {
+        let main_window = request.await;
+        cx.update(|cx| adopt_main_window(main_window, cx));
+    })
+    .detach();
+}
+
+fn adopt_main_window(main_window: Result<MainWindow>, cx: &mut App) {
+    let main_window = match main_window {
+        Ok(main_window) => main_window,
+        Err(error) => {
+            eprintln!("Failed to open Castle window: {error}");
+            cx.global_mut::<TrayController>()
+                .main_window
+                .finish_opening(None);
+            set_main_window_visibility(false, cx);
+            return;
+        }
     };
     if let Err(error) = install_main_window_close_handler(&main_window, cx) {
         eprintln!("Failed to install Castle window close handler: {error}");
@@ -375,7 +430,7 @@ fn show_main_window(cx: &mut App) {
     let handle = main_window.handle;
     {
         let controller = cx.global_mut::<TrayController>();
-        controller.main_window = Some(main_window);
+        controller.main_window.finish_opening(Some(main_window));
         controller.hide_generation = controller.hide_generation.saturating_add(1);
     }
     match handle.update(cx, |_, window, cx| {
@@ -387,38 +442,62 @@ fn show_main_window(cx: &mut App) {
     }
 }
 
-fn show_quick_capture(
-    window_handle: Option<WindowHandle<QuickCaptureView>>,
-    capture_saved: CaptureSavedHandler,
-    cx: &mut App,
-) {
-    if let Some(window_handle) = window_handle {
-        match window_handle.update(cx, |view, window, cx| {
-            set_window_visible(window, true);
-            view.present(window, cx);
-        }) {
+fn show_quick_capture(cx: &mut App) {
+    let existing = match cx
+        .global_mut::<TrayController>()
+        .quick_capture_window
+        .request_show()
+    {
+        ShowRequest::Pending => return,
+        ShowRequest::Existing(window) => Some(window),
+        ShowRequest::Open => None,
+    };
+    if let Some(window) = existing {
+        match window.update(cx, present_quick_capture) {
             Ok(()) => return,
             Err(err) => eprintln!("Failed to show quick capture window: {err}"),
         }
     }
+    open_quick_capture_window(true, cx);
+}
 
+fn open_quick_capture_window(present: bool, cx: &mut App) {
+    let capture_saved = cx.global::<TrayController>().capture_saved.clone();
     let set_window_visible: WindowVisibilityHandler = Rc::new(set_window_visible);
-    let visibility_for_window = set_window_visible.clone();
-    let Ok(window_handle) = quick_capture::open_window(capture_saved, set_window_visible, cx)
-    else {
-        eprintln!("Failed to create quick capture window");
-        return;
+    let request = quick_capture::open_window(capture_saved, set_window_visible, cx);
+    cx.global_mut::<TrayController>()
+        .quick_capture_window
+        .begin_opening(present);
+    cx.spawn(async move |cx| {
+        let window = request.await;
+        cx.update(|cx| adopt_quick_capture_window(window, cx));
+    })
+    .detach();
+}
+
+fn adopt_quick_capture_window(window: Result<QuickCaptureWindow>, cx: &mut App) {
+    let slot = &mut cx.global_mut::<TrayController>().quick_capture_window;
+    let window = match window {
+        Ok(window) => window,
+        Err(err) => {
+            eprintln!("Failed to open quick capture window: {err}");
+            slot.finish_opening(None);
+            return;
+        }
     };
-
-    if let Err(err) = window_handle.update(cx, |view, window, cx| {
-        visibility_for_window(window, true);
-        view.present(window, cx);
-    }) {
+    let present = slot.finish_opening(Some(window.clone()));
+    if present && let Err(err) = window.update(cx, present_quick_capture) {
         eprintln!("Failed to present quick capture window: {err}");
-        return;
     }
+}
 
-    cx.global_mut::<TrayController>().quick_capture_window = Some(window_handle);
+fn present_quick_capture(
+    view: &mut QuickCaptureView,
+    window: &mut Window,
+    cx: &mut Context<QuickCaptureView>,
+) {
+    set_window_visible(window, true);
+    view.present(window, cx);
 }
 
 fn hide_window(window: &mut Window, cx: &mut App) {
@@ -430,7 +509,7 @@ fn hide_window(window: &mut Window, cx: &mut App) {
     let state = cx
         .global::<TrayController>()
         .main_window
-        .as_ref()
+        .open()
         .and_then(|main_window| main_window.shell.upgrade())
         .map(|shell| shell.read(cx).tray_release_state(cx))
         .unwrap_or(TrayReleaseState::Ready);
@@ -441,7 +520,7 @@ fn hide_window(window: &mut Window, cx: &mut App) {
         controller.last_main_window_bounds = Some(bounds);
         let handle = controller
             .main_window
-            .as_ref()
+            .open()
             .map(|main_window| main_window.handle);
         (controller.hide_generation, handle)
     };
@@ -449,7 +528,7 @@ fn hide_window(window: &mut Window, cx: &mut App) {
     match state {
         TrayReleaseState::Ready => {
             window.remove_window();
-            cx.global_mut::<TrayController>().main_window = None;
+            cx.global_mut::<TrayController>().main_window = TrayWindow::Closed;
         }
         TrayReleaseState::Saving => {
             if let Some(handle) = handle {
@@ -485,7 +564,7 @@ fn try_release_hidden_window(handle: AnyWindowHandle, generation: u64, cx: &mut 
 
     let state = controller
         .main_window
-        .as_ref()
+        .open()
         .and_then(|main_window| main_window.shell.upgrade())
         .map(|shell| shell.read(cx).tray_release_state(cx))
         .unwrap_or(TrayReleaseState::Ready);
@@ -495,7 +574,7 @@ fn try_release_hidden_window(handle: AnyWindowHandle, generation: u64, cx: &mut 
             if let Err(error) = handle.update(cx, |_, window, _| window.remove_window()) {
                 eprintln!("Failed to release hidden Castle window: {error}");
             }
-            cx.global_mut::<TrayController>().main_window = None;
+            cx.global_mut::<TrayController>().main_window = TrayWindow::Closed;
             true
         }
         TrayReleaseState::Saving => false,
@@ -673,5 +752,33 @@ mod tests {
         publish_main_window_visibility(&sender, true);
         assert!(receiver.has_changed().is_ok_and(|changed| changed));
         assert!(*receiver.borrow_and_update());
+    }
+
+    #[test]
+    fn show_requests_while_opening_wait_for_the_pending_window() {
+        let mut slot = TrayWindow::<u32>::Closed;
+        assert_eq!(slot.request_show(), ShowRequest::Open);
+
+        slot.begin_opening(false);
+        assert_eq!(slot.request_show(), ShowRequest::Pending);
+        assert_eq!(slot.request_show(), ShowRequest::Pending);
+        assert!(
+            slot.finish_opening(Some(7)),
+            "a show request during opening presents the window once it opens"
+        );
+        assert_eq!(slot.request_show(), ShowRequest::Existing(7));
+    }
+
+    #[test]
+    fn prewarmed_window_stays_hidden_and_failed_opening_can_retry() {
+        let mut slot = TrayWindow::<u32>::Closed;
+        slot.begin_opening(false);
+        assert!(!slot.finish_opening(Some(3)));
+        assert_eq!(slot.open(), Some(&3));
+
+        slot.begin_opening(true);
+        assert!(slot.finish_opening(None));
+        assert_eq!(slot.open(), None);
+        assert_eq!(slot.request_show(), ShowRequest::Open);
     }
 }

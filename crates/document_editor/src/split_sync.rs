@@ -4,8 +4,8 @@ use super::{DocumentEditorView, DocumentKind};
 use gpui_kit::component::input::{EditorState, RopeExt as _};
 use gpui_kit::{
     App, Bounds, Context, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
-    HitboxBehavior, IntoElement, LayoutId, ListOffset, ListState, Pixels, Position,
-    ScrollWheelEvent, Style, Task, WeakEntity, Window, point, px, relative,
+    HitboxBehavior, LayoutId, ListOffset, ListState, Pixels, Position, ScrollEvent, Style, Task,
+    WeakEntity, Window, point, px, relative,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -50,14 +50,6 @@ impl PreviewScrollBoundaryGuard {
             wheel_direction,
             view,
         }
-    }
-}
-
-impl IntoElement for PreviewScrollBoundaryGuard {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -119,7 +111,7 @@ impl Element for PreviewScrollBoundaryGuard {
         let list = self.list.clone();
         let wheel_direction = self.wheel_direction.clone();
         let view = self.view.clone();
-        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase != DispatchPhase::Capture || !hitbox_id.should_handle_scroll(window) {
                 return;
             }

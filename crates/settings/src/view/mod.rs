@@ -1,8 +1,8 @@
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme, Disableable as _, Icon, IconName, IndexPath, Sizable as _, Size, ThemeRegistry,
-    WindowExt as _,
+    ActiveTheme, Disableable as _, ElementExt as _, Icon, IconName, IndexPath, Sizable as _, Size,
+    ThemeRegistry, WindowExt as _,
     button::Button,
     group_box::GroupBoxVariant,
     kbd::Kbd,
@@ -12,13 +12,13 @@ use gpui_kit::component::{
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
 };
 use gpui_kit::{
-    App, AppContext as _, Axis, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StyleRefinement, Styled, Subscription, Window, div, prelude::FluentBuilder as _,
-    px, rems,
+    App, AppContext as _, Axis, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StyleRefinement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px, rems,
 };
 
 use crate::shortcuts::shortcut_context_name;
-use std::{rc::Rc, sync::Arc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use crate::{
     AppSettings, DEFAULT_AUTOMATIC_BACKUP_INTERVAL_DAYS, DEFAULT_AUTOMATIC_BACKUP_RETENTION,
@@ -88,6 +88,9 @@ pub enum AgentAccessAvailability {
 pub trait AgentAccess: Send + Sync {
     fn status(&self) -> Result<AgentAccessAvailability, String>;
     fn set_enabled(&self, enabled: bool) -> Result<AgentAccessAvailability, String>;
+    fn setup_mcp(&self) -> Result<String, String> {
+        Err("MCP setup is unavailable in this application.".into())
+    }
 }
 
 type SidebarVisible = Rc<dyn Fn(&App) -> bool>;
@@ -97,6 +100,7 @@ type UpdateQuickCaptureShortcut = Rc<dyn Fn(&str, &mut App)>;
 type UpdateStartAtLogin = Rc<dyn Fn(bool) -> Result<(), String>>;
 type ShortcutProvider = Rc<dyn Fn(&App) -> Vec<ShortcutReference>>;
 type OpenSettingsFileAction = Rc<dyn Fn(&mut Window, &mut App)>;
+type CloseSettingsDialogAction = Rc<dyn Fn(&mut Window, &mut App)>;
 type WorkspaceArchiveAction = Rc<dyn Fn(&mut Window, &mut App)>;
 type AutomaticBackupsToggleAction = Rc<dyn Fn(bool, &mut App)>;
 
@@ -203,6 +207,9 @@ enum AgentAccessState {
 
 pub struct SettingsView {
     dialog_open: bool,
+    dialog_focus_handle: Option<FocusHandle>,
+    dialog_return_focus_handle: Option<FocusHandle>,
+    dialog_focus_epoch: u64,
     agent_access_state: AgentAccessState,
     integration: SettingsIntegration,
 }
@@ -211,6 +218,9 @@ impl SettingsView {
     pub fn new(integration: SettingsIntegration) -> Self {
         Self {
             dialog_open: false,
+            dialog_focus_handle: None,
+            dialog_return_focus_handle: None,
+            dialog_focus_epoch: 0,
             agent_access_state: AgentAccessState::Checking,
             integration,
         }
@@ -221,10 +231,16 @@ impl SettingsView {
             if window.has_active_dialog(cx) {
                 return;
             }
-            self.dialog_open = false;
+            self.clear_dialog_state();
         }
 
         self.dialog_open = true;
+        self.dialog_return_focus_handle = window.focused(cx);
+        self.dialog_focus_epoch = self.dialog_focus_epoch.wrapping_add(1);
+        let dialog_focus_epoch = self.dialog_focus_epoch;
+        let dialog_focus_handle = cx.focus_handle();
+        let focus_dialog_on_mount = Rc::new(Cell::new(true));
+        self.dialog_focus_handle = Some(dialog_focus_handle.clone());
         let settings = cx.entity();
         let settings_owner = settings.clone();
 
@@ -249,18 +265,51 @@ impl SettingsView {
                     let settings_owner = settings_owner.clone();
                     move |_, _, cx| {
                         settings_owner.update(cx, |settings, cx| {
-                            settings.dialog_open = false;
+                            settings.clear_dialog_state();
                             cx.notify();
                         });
                     }
                 })
                 .content({
                     let settings = settings.clone();
+                    let dialog_focus_handle = dialog_focus_handle.clone();
+                    let focus_dialog_on_mount = focus_dialog_on_mount.clone();
                     move |content, _, cx| {
                         let open_settings_file =
                             settings.read(cx).integration.open_settings_file.clone();
+                        let settings_for_close = settings.clone();
+                        let close_settings: CloseSettingsDialogAction =
+                            Rc::new(move |window, cx| {
+                                settings_for_close.update(cx, |settings, cx| {
+                                    settings.close_for_transition(window, cx);
+                                });
+                            });
+                        let focus_on_mount = focus_dialog_on_mount.clone();
+                        let focus_settings = settings.clone();
                         content.px_4().pb_4().child(
                             div()
+                                .id("settings-dialog-focus-scope")
+                                .track_focus(&dialog_focus_handle)
+                                .on_prepaint({
+                                    let dialog_focus_handle = dialog_focus_handle.clone();
+                                    let focus_on_mount = focus_on_mount.clone();
+                                    let focus_settings = focus_settings.clone();
+                                    move |_, window, _cx| {
+                                        if focus_on_mount.replace(false) {
+                                            let settings = focus_settings.clone();
+                                            let dialog_focus_handle = dialog_focus_handle.clone();
+                                            window.on_next_frame(move |window, cx| {
+                                                let current = settings.read(cx);
+                                                if current.dialog_open
+                                                    && current.dialog_focus_epoch
+                                                        == dialog_focus_epoch
+                                                {
+                                                    dialog_focus_handle.focus(window, cx);
+                                                }
+                                            });
+                                        }
+                                    }
+                                })
                                 .size_full()
                                 .relative()
                                 .overflow_hidden()
@@ -278,6 +327,7 @@ impl SettingsView {
                                         .pages(setting_pages(settings.clone(), cx)),
                                 )
                                 .child(settings_sidebar_footer(
+                                    close_settings,
                                     open_settings_file,
                                     sidebar_width,
                                     *cx.theme().tokens.background,
@@ -287,6 +337,55 @@ impl SettingsView {
                     }
                 })
         });
+    }
+
+    pub fn close_on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.dialog_open || !window.has_active_dialog(cx) {
+            return false;
+        }
+
+        let return_focus_handle = self.dialog_return_focus_handle.clone();
+        window.close_dialog(cx);
+        if !window.has_active_dialog(cx) {
+            let return_focus_handle = self.clear_dialog_state().or(return_focus_handle);
+            if let Some(focus_handle) = return_focus_handle {
+                focus_handle.focus(window, cx);
+            }
+            cx.notify();
+        } else {
+            cx.notify();
+        }
+        true
+    }
+
+    fn close_for_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dialog_open {
+            return;
+        }
+
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+
+        let return_focus_handle = self.clear_dialog_state();
+        if !window.has_active_dialog(cx)
+            && let Some(focus_handle) = return_focus_handle
+        {
+            focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn clear_dialog_state(&mut self) -> Option<FocusHandle> {
+        self.dialog_open = false;
+        self.dialog_focus_handle = None;
+        let return_focus_handle = self.dialog_return_focus_handle.take();
+        self.dialog_focus_epoch = self.dialog_focus_epoch.wrapping_add(1);
+        return_focus_handle
+    }
+
+    pub fn is_dialog_open(&self) -> bool {
+        self.dialog_open
     }
 
     pub fn refresh_agent_access(&mut self, cx: &mut Context<Self>) {
@@ -400,6 +499,7 @@ fn settings_sidebar_style(background: gpui_kit::Hsla, border: gpui_kit::Hsla) ->
 }
 
 fn settings_sidebar_footer(
+    close_settings: CloseSettingsDialogAction,
     open_settings_file: OpenSettingsFileAction,
     sidebar_width: f32,
     background: gpui_kit::Hsla,
@@ -422,7 +522,7 @@ fn settings_sidebar_footer(
                 .outline()
                 .w_full()
                 .on_click(move |_, window, cx| {
-                    window.close_dialog(cx);
+                    close_settings(window, cx);
                     open_settings_file(window, cx);
                 }),
         )
@@ -473,6 +573,9 @@ fn start_at_login_field(settings: Entity<SettingsView>) -> SettingField<SharedSt
             Ok(()) => {
                 AppSettings::set_start_at_login(false, cx);
                 cx.refresh_windows();
+                if let Some(focus_handle) = settings.read(cx).dialog_focus_handle.clone() {
+                    focus_handle.focus(window, cx);
+                }
             }
             Err(error) => {
                 window.push_notification(
@@ -944,6 +1047,8 @@ fn workspace_archive_item(settings: Entity<SettingsView>) -> SettingItem {
         let integration = settings.read(cx).integration.clone();
         let import_workspace = integration.import_workspace.clone();
         let export_workspace = integration.export_workspace.clone();
+        let settings_for_import = settings.clone();
+        let settings_for_export = settings.clone();
         let stacked = settings_row_is_stacked(options.layout());
 
         gpui_kit::component::h_flex()
@@ -976,7 +1081,9 @@ fn workspace_archive_item(settings: Entity<SettingsView>) -> SettingItem {
                             .outline()
                             .with_size(options.size())
                             .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
+                                settings_for_import.update(cx, |settings, cx| {
+                                    settings.close_for_transition(window, cx);
+                                });
                                 import_workspace(window, cx);
                             }),
                     )
@@ -987,7 +1094,9 @@ fn workspace_archive_item(settings: Entity<SettingsView>) -> SettingItem {
                             .outline()
                             .with_size(options.size())
                             .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
+                                settings_for_export.update(cx, |settings, cx| {
+                                    settings.close_for_transition(window, cx);
+                                });
                                 export_workspace(window, cx);
                             }),
                     ),
@@ -1023,6 +1132,7 @@ fn automatic_backup_restore_item(settings: Entity<SettingsView>) -> SettingItem 
             .integration
             .restore_automatic_backup
             .clone();
+        let settings_for_restore = settings.clone();
         let stacked = settings_row_is_stacked(options.layout());
 
         gpui_kit::component::h_flex()
@@ -1050,7 +1160,9 @@ fn automatic_backup_restore_item(settings: Entity<SettingsView>) -> SettingItem 
                     .outline()
                     .with_size(options.size())
                     .on_click(move |_, window, cx| {
-                        window.close_dialog(cx);
+                        settings_for_restore.update(cx, |settings, cx| {
+                            settings.close_for_transition(window, cx);
+                        });
                         restore(window, cx);
                     }),
             )
@@ -1221,6 +1333,30 @@ mod tests {
 
     struct SettingsFooterHarness;
 
+    struct TestSettingsAgentAccess;
+
+    impl AgentAccess for TestSettingsAgentAccess {
+        fn status(&self) -> Result<AgentAccessAvailability, String> {
+            Ok(AgentAccessAvailability::ServerUnavailable)
+        }
+
+        fn set_enabled(&self, _enabled: bool) -> Result<AgentAccessAvailability, String> {
+            Ok(AgentAccessAvailability::ServerUnavailable)
+        }
+    }
+
+    fn test_settings_view() -> SettingsView {
+        SettingsView::new(SettingsIntegration::new(
+            |_| true,
+            |_, _| {},
+            |_, _| {},
+            |_, _| {},
+            |_| Vec::new(),
+            WorkspaceArchiveActions::new(|_, _| {}, |_, _| {}),
+            Arc::new(TestSettingsAgentAccess),
+        ))
+    }
+
     impl gpui_kit::Render for SettingsFooterHarness {
         fn render(
             &mut self,
@@ -1228,6 +1364,7 @@ mod tests {
             _: &mut gpui_kit::Context<Self>,
         ) -> impl gpui_kit::IntoElement {
             div().relative().size_full().child(settings_sidebar_footer(
+                Rc::new(|_, _| {}),
                 Rc::new(|_, _| {}),
                 320.,
                 gpui_kit::hsla(0.6, 0.2, 0.15, 1.0),
@@ -1302,13 +1439,12 @@ mod tests {
 
     #[gpui_kit::test]
     fn settings_file_action_uses_default_control_size(cx: &mut gpui_kit::TestAppContext) {
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            cx.open_window(Default::default(), |window, cx| {
-                let harness = cx.new(|_| SettingsFooterHarness);
-                cx.new(|cx| gpui_kit::component::Root::new(harness, window, cx))
-            })
-            .expect("settings footer test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let harness = cx.new(|_| SettingsFooterHarness);
+            gpui_kit::component::Root::new(harness, window, cx)
         });
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
         cx.simulate_resize(gpui_kit::size(gpui_kit::px(400.), gpui_kit::px(200.)));
@@ -1324,6 +1460,21 @@ mod tests {
             gpui_kit::px(32.),
             "a standalone settings action should use the default control size"
         );
+    }
+
+    #[test]
+    fn clearing_settings_dialog_state_invalidates_pending_focus() {
+        let mut settings = test_settings_view();
+        settings.dialog_open = true;
+        settings.dialog_focus_epoch = 14;
+
+        let return_focus_handle = settings.clear_dialog_state();
+
+        assert!(return_focus_handle.is_none());
+        assert!(!settings.dialog_open);
+        assert!(settings.dialog_focus_handle.is_none());
+        assert!(settings.dialog_return_focus_handle.is_none());
+        assert_eq!(settings.dialog_focus_epoch, 15);
     }
 
     #[cfg(target_os = "windows")]
@@ -1360,13 +1511,11 @@ mod tests {
                 )
             })
         });
-        let window = cx.update(|cx| {
-            let settings = settings.clone();
-            cx.open_window(Default::default(), move |window, cx| {
-                let harness = cx.new(|_| StartupSettingHarness { settings });
-                cx.new(|cx| gpui_kit::component::Root::new(harness, window, cx))
-            })
-            .expect("startup settings test window should open")
+        let window = cx.add_window(|window, cx| {
+            let harness = cx.new(|_| StartupSettingHarness {
+                settings: settings.clone(),
+            });
+            gpui_kit::component::Root::new(harness, window, cx)
         });
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
         cx.simulate_resize(gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(600.)));

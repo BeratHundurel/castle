@@ -15,15 +15,18 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, Global, InteractiveElement as _,
-    IntoElement, KeyBinding, MouseButton, ParentElement as _, Render, SharedString, Styled as _,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
-    actions, div, prelude::FluentBuilder as _, px, size,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable as _, Global,
+    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
+    SharedString, Styled as _, Task, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowKind, WindowOptions, actions, div, prelude::FluentBuilder as _, px,
+    size,
 };
 use runtime::AppRuntime;
 use storage::{
     MutationOrigin,
-    workspace::api::{BoardSummary, CreateInboxTaskInput, CreateNoteInput, ProjectSummary},
+    workspace::api::{
+        BoardSummary, CreateEntryInput, CreateInboxTaskInput, CreateNoteInput, ProjectSummary,
+    },
 };
 
 const QUICK_CAPTURE_WIDTH: f32 = 560.0;
@@ -54,6 +57,7 @@ enum CaptureKind {
 enum CaptureInput {
     Note(CreateNoteInput),
     Task(CreateInboxTaskInput),
+    Entry(CreateEntryInput),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -100,6 +104,28 @@ impl SearchableListItem for BoardChoice {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ListChoice {
+    id: i64,
+    label: SharedString,
+}
+
+impl SearchableListItem for ListChoice {
+    type Value = i64;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.id
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        self.label.to_lowercase().contains(&query.to_lowercase())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CapturePhase {
     Ready,
@@ -110,6 +136,11 @@ pub struct QuickCaptureView {
     textarea: Entity<TextareaState>,
     project_select: Entity<SelectState<SearchableVec<ProjectChoice>>>,
     board_select: Entity<SelectState<SearchableVec<BoardChoice>>>,
+    list_select: Entity<SelectState<SearchableVec<ListChoice>>>,
+    selected_board_id: Option<i64>,
+    lists_revision: u64,
+    lists_loading: bool,
+    lists_load_error: Option<SharedString>,
     due_date_picker: Entity<DatePickerState>,
     projects: Vec<ProjectSummary>,
     boards: Vec<BoardSummary>,
@@ -174,6 +205,28 @@ impl QuickCaptureView {
             .searchable(true)
         });
         let due_date_picker = cx.new(|cx| DatePickerState::new(window, cx));
+        let list_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::<ListChoice>::new(Vec::new()),
+                None,
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+
+        cx.subscribe_in(
+            &board_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<BoardChoice>>, window, cx| {
+                let SelectEvent::Confirm(board_id) = event;
+                this.selected_board_id = board_id.flatten();
+                this.load_list_options(window, cx);
+                this.error = None;
+                cx.notify();
+            },
+        )
+        .detach();
 
         cx.subscribe_in(
             &textarea,
@@ -210,8 +263,10 @@ impl QuickCaptureView {
             &due_date_picker,
             window,
             |this, _, event: &DatePickerEvent, _, cx| {
-                if let DatePickerEvent::Change(Date::Single(date)) = event {
-                    this.due_on = date.map(|date| date.format("%Y-%m-%d").to_string());
+                if let DatePickerEvent::Change(value) = event
+                    && let Date::Single(date) = value.date()
+                {
+                    this.due_on = date.map(|date| date.strftime("%Y-%m-%d").to_string());
                     this.error = None;
                     cx.notify();
                 }
@@ -224,6 +279,11 @@ impl QuickCaptureView {
             textarea,
             project_select,
             board_select,
+            list_select,
+            selected_board_id: None,
+            lists_revision: 0,
+            lists_loading: false,
+            lists_load_error: None,
             due_date_picker,
             projects: Vec::new(),
             boards: Vec::new(),
@@ -333,6 +393,74 @@ impl QuickCaptureView {
             select.set_items(SearchableVec::new(choices), window, cx);
             select.set_selected_value(&None, window, cx);
         });
+        self.selected_board_id = None;
+        self.load_list_options(window, cx);
+    }
+
+    fn load_list_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.lists_revision += 1;
+        let revision = self.lists_revision;
+        self.lists_loading = false;
+        self.lists_load_error = None;
+        self.list_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(Vec::new()), window, cx);
+            select.set_selected_index(None, window, cx);
+        });
+        let Some(board_id) = self.selected_board_id else {
+            return;
+        };
+        self.lists_loading = true;
+        let task = cx.global::<AppRuntime>().spawn_store(
+            cx.background_executor(),
+            move |store| async move {
+                Ok::<_, anyhow::Error>(
+                    store
+                        .get_board(board_id)
+                        .await?
+                        .lists
+                        .into_iter()
+                        .map(|list| ListChoice {
+                            id: list.id,
+                            label: list.title.into(),
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            },
+        );
+        cx.spawn_in(window, async move |this, window| {
+            let result = match task.await {
+                Ok(result) => result,
+                Err(error) => Err(anyhow!("storage task failed: {error}")),
+            };
+            window
+                .update(|window, cx| {
+                    this.update(cx, |this, cx| {
+                        if this.lists_revision != revision {
+                            return;
+                        }
+                        this.lists_loading = false;
+                        match result {
+                            Ok(choices) => {
+                                let first = choices.first().map(|choice| choice.id);
+                                this.list_select.update(cx, |select, cx| {
+                                    select.set_items(SearchableVec::new(choices), window, cx);
+                                    if let Some(first) = first {
+                                        select.set_selected_value(&first, window, cx);
+                                    }
+                                });
+                            }
+                            Err(error) => {
+                                this.lists_load_error =
+                                    Some(format!("Could not load lists: {error}").into());
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .ok();
+        })
+        .detach();
     }
 
     fn set_capture_kind(&mut self, kind: CaptureKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -401,7 +529,12 @@ impl QuickCaptureView {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.phase == CapturePhase::Saving {
+        if self.phase == CapturePhase::Saving
+            || (self.capture_kind == CaptureKind::Task
+                && (self.workspace_loading
+                    || self.lists_loading
+                    || self.lists_load_error.is_some()))
+        {
             return;
         }
 
@@ -420,10 +553,13 @@ impl QuickCaptureView {
             .flatten();
         let input = match self.capture_kind {
             CaptureKind::Note => capture_note_input(&content, project_id).map(CaptureInput::Note),
-            CaptureKind::Task => {
-                capture_task_input(&content, project_id, board_id, self.due_on.clone())
-                    .map(CaptureInput::Task)
-            }
+            CaptureKind::Task => capture_task_input(
+                &content,
+                project_id,
+                board_id,
+                self.list_select.read(cx).selected_value().copied(),
+                self.due_on.clone(),
+            ),
         };
         let Some(input) = input else {
             return;
@@ -431,7 +567,7 @@ impl QuickCaptureView {
 
         let item_label = match &input {
             CaptureInput::Note(_) => "note",
-            CaptureInput::Task(_) => "task",
+            CaptureInput::Task(_) | CaptureInput::Entry(_) => "task",
         };
         self.phase = CapturePhase::Saving;
         self.error = None;
@@ -446,6 +582,7 @@ impl QuickCaptureView {
                     CaptureInput::Task(input) => {
                         mutations.create_inbox_task(input).await.map(|_| ())
                     }
+                    CaptureInput::Entry(input) => mutations.create_entry(input).await.map(|_| ()),
                 }
             },
         );
@@ -603,13 +740,13 @@ impl QuickCaptureView {
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("Save to"),
+                                        .child("Board"),
                                 )
                                 .child(
                                     Select::new(&self.board_select)
                                         .id("quick-capture-board")
                                         .placeholder("Inbox")
-                                        .accessibility_label("Save to")
+                                        .accessibility_label("Board")
                                         .search_placeholder("Search boards")
                                         .menu_max_h(px(220.))
                                         .disabled(saving || self.workspace_loading)
@@ -617,6 +754,43 @@ impl QuickCaptureView {
                                         .w_full(),
                                 ),
                         ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("List"),
+                            )
+                            .child(
+                                Select::new(&self.list_select)
+                                    .id("quick-capture-list")
+                                    .placeholder(if self.lists_loading {
+                                        "Loading lists…"
+                                    } else {
+                                        "Inbox"
+                                    })
+                                    .accessibility_label("List")
+                                    .search_placeholder("Search lists")
+                                    .menu_max_h(px(220.))
+                                    .disabled(
+                                        saving
+                                            || self.workspace_loading
+                                            || self.lists_loading
+                                            || self.lists_load_error.is_some()
+                                            || self.list_select.read(cx).selected_value().is_none(),
+                                    )
+                                    .small()
+                                    .w_full(),
+                            ),
                     )
                     .child(
                         div().w(px(140.)).flex_shrink_0().child(
@@ -639,6 +813,9 @@ impl QuickCaptureView {
                     ),
             )
             .when_some(self.workspace_load_error.clone(), |this, error| {
+                this.child(div().text_xs().text_color(theme.danger).child(error))
+            })
+            .when_some(self.lists_load_error.clone(), |this, error| {
                 this.child(div().text_xs().text_color(theme.danger).child(error))
             })
     }
@@ -689,7 +866,14 @@ impl QuickCaptureView {
                             .primary()
                             .small()
                             .loading(saving)
-                            .disabled(saving || !self.has_content)
+                            .disabled(
+                                saving
+                                    || !self.has_content
+                                    || (self.capture_kind == CaptureKind::Task
+                                        && (self.workspace_loading
+                                            || self.lists_loading
+                                            || self.lists_load_error.is_some())),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                     ),
             )
@@ -780,10 +964,11 @@ pub fn open_window(
     capture_saved: CaptureSavedHandler,
     set_window_visible: WindowVisibilityHandler,
     cx: &mut App,
-) -> Result<gpui_kit::WindowHandle<QuickCaptureView>> {
-    cx.open_window(
+) -> Task<Result<QuickCaptureWindow>> {
+    let window = gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::centered(
+                None,
                 size(px(QUICK_CAPTURE_WIDTH), px(QUICK_CAPTURE_HEIGHT)),
                 cx,
             )),
@@ -803,10 +988,33 @@ pub fn open_window(
             window_decorations: Some(WindowDecorations::Client),
             ..Default::default()
         },
+        cx,
         move |window, cx| {
             cx.new(|cx| QuickCaptureView::new(window, capture_saved, set_window_visible, cx))
         },
-    )
+    );
+    cx.spawn(async move |_| {
+        let (handle, view) = window.await?;
+        Ok(QuickCaptureWindow { handle, view })
+    })
+}
+
+#[derive(Clone)]
+pub struct QuickCaptureWindow {
+    handle: AnyWindowHandle,
+    view: Entity<QuickCaptureView>,
+}
+
+impl QuickCaptureWindow {
+    pub fn update<R>(
+        &self,
+        cx: &mut App,
+        update: impl FnOnce(&mut QuickCaptureView, &mut Window, &mut Context<QuickCaptureView>) -> R,
+    ) -> anyhow::Result<R> {
+        self.handle.update(cx, |_, window, cx| {
+            self.view.update(cx, |view, cx| update(view, window, cx))
+        })
+    }
 }
 
 fn project_choices(projects: &[ProjectSummary]) -> Vec<ProjectChoice> {
@@ -862,8 +1070,9 @@ fn capture_task_input(
     content: &str,
     project_id: Option<i64>,
     board_id: Option<i64>,
+    list_id: Option<i64>,
     due_on: Option<String>,
-) -> Option<CreateInboxTaskInput> {
+) -> Option<CaptureInput> {
     let content = content.trim();
     if content.is_empty() {
         return None;
@@ -877,12 +1086,21 @@ fn capture_task_input(
         .trim()
         .to_string();
 
-    Some(CreateInboxTaskInput {
-        title: note_title(content),
-        description,
-        project_id,
-        board_id,
-        due_on,
+    let title = note_title(content);
+    Some(match (board_id, list_id) {
+        (Some(_), Some(list_id)) => CaptureInput::Entry(CreateEntryInput {
+            list_id,
+            title,
+            description,
+            due_on,
+        }),
+        _ => CaptureInput::Task(CreateInboxTaskInput {
+            title,
+            description,
+            project_id,
+            board_id,
+            due_on,
+        }),
     })
 }
 
@@ -901,7 +1119,40 @@ fn note_title(content: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_input, note_title};
+    use super::{CaptureInput, capture_input, capture_task_input, note_title};
+
+    #[test]
+    fn task_capture_targets_selected_list_instead_of_creating_an_inbox() {
+        let input = capture_task_input(
+            "Ship release\n\nVerify installer",
+            Some(2),
+            Some(3),
+            Some(7),
+            Some("2026-10-02".into()),
+        )
+        .expect("non-empty task");
+        let CaptureInput::Entry(input) = input else {
+            panic!("a selected list must use direct entry creation");
+        };
+        assert_eq!(input.list_id, 7);
+        assert_eq!(input.title, "Ship release");
+        assert_eq!(input.description, "Verify installer");
+        assert_eq!(input.due_on.as_deref(), Some("2026-10-02"));
+    }
+
+    #[test]
+    fn task_capture_keeps_inbox_fallback_without_a_list() {
+        for board_id in [None, Some(3)] {
+            let input =
+                capture_task_input("Task", Some(2), board_id, None, None).expect("non-empty task");
+            let CaptureInput::Task(input) = input else {
+                panic!("capture without a list must use the inbox fallback");
+            };
+            assert_eq!(input.board_id, board_id);
+            assert_eq!(input.project_id, Some(2));
+        }
+        assert!(capture_task_input(" \n\t", None, Some(3), Some(7), None).is_none());
+    }
 
     #[test]
     fn capture_input_rejects_blank_content() {

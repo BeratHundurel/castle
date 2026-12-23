@@ -2,15 +2,15 @@
 
 mod icons;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 #[cfg(debug_assertions)]
 use dotenvy::dotenv;
-use gpui_kit::component::{Root, Theme, ThemeRegistry, TitleBar};
-use gpui_kit::{App, AppContext, Bounds, SharedString, WindowBounds, WindowOptions, px, size};
+use gpui_kit::component::{Theme, ThemeRegistry, TitleBar};
+use gpui_kit::{App, Bounds, SharedString, Task, WindowBounds, WindowOptions, px, size};
 use std::{borrow::Cow, fs, rc::Rc, sync::Arc};
 use storage::{Store, StoreOptions};
 
-use app::{app_paths::AppPaths, keymap, system_notifications, tray};
+use app::{app_paths::AppPaths, http_client::CastleHttpClient, keymap, system_notifications, tray};
 use runtime::AppRuntime;
 use settings::AppSettings;
 use shell::{AppShell, ShellIntegration};
@@ -20,6 +20,8 @@ const MAIN_WINDOW_MIN_HEIGHT: f32 = 600.;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(debug_assertions)]
+    let _ = dotenv();
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if let Some(argument) = arguments.first() {
         if argument == "--register-mcp" {
@@ -34,9 +36,6 @@ async fn main() -> Result<()> {
     let start_in_tray = app::startup::starts_in_tray(arguments);
 
     let app = gpui_kit::application().with_assets(icons::CastleAssets);
-    #[cfg(debug_assertions)]
-    let _ = dotenv();
-
     let paths = AppPaths::discover()?;
     fs::create_dir_all(&paths.data_dir)?;
     let db_path = paths.database_path()?;
@@ -64,13 +63,15 @@ async fn main() -> Result<()> {
     }
 
     system_notifications::start(store, &db_path).await;
+    let tokio_runtime = tokio::runtime::Handle::current();
 
     app.run(move |cx| {
         gpui_kit::init(cx);
+        document_editor::init(cx);
         load_bundled_fonts(cx);
         keymap::init(cx);
 
-        init_http_client(cx);
+        init_http_client(tokio_runtime, cx);
         init_themes(cx);
 
         settings.apply_to_theme(cx);
@@ -89,51 +90,48 @@ async fn main() -> Result<()> {
             create_main_window(main_window_visibility_receiver.clone(), bounds, cx)
         });
 
-        let initial_window = open_initial_window(start_in_tray, || window_factory(None, cx))
-            .expect("Failed to open Castle window");
-
-        if let Err(error) = tray::init(
+        let tray_result = tray::init(
             window_factory.clone(),
-            initial_window,
+            !start_in_tray,
             main_window_visibility.clone(),
             cx,
-        ) {
+        );
+        if let Err(error) = tray_result {
             eprintln!("Failed to initialize Castle tray integration: {error}");
             if start_in_tray {
                 main_window_visibility.send_replace(true);
-                window_factory(None, cx)
-                    .expect("Failed to open Castle window after tray initialization failed");
             }
+            open_main_window_without_tray(window_factory(None, cx), cx);
         }
     });
 
     Ok(())
 }
 
-fn open_initial_window<T>(
-    start_in_tray: bool,
-    open: impl FnOnce() -> Result<T>,
-) -> Result<Option<T>> {
-    if start_in_tray {
-        Ok(None)
-    } else {
-        open().map(Some)
-    }
+/// Without a tray the main window is the only way back into Castle, so a
+/// failure to open it ends the process.
+fn open_main_window_without_tray(request: Task<Result<tray::MainWindow>>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        if let Err(error) = request.await {
+            eprintln!("Failed to open Castle window: {error}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 fn create_main_window(
     main_window_visibility: tokio::sync::watch::Receiver<bool>,
     saved_bounds: Option<WindowBounds>,
     cx: &mut App,
-) -> Result<tray::MainWindow> {
+) -> Task<Result<tray::MainWindow>> {
     let bounds = saved_bounds
         .map(window_bounds_for_tray_restore)
         .unwrap_or_else(|| {
             WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(768.)), cx))
         });
 
-    let mut shell = None;
-    let window = cx.open_window(main_window_options(bounds), |window, cx| {
+    let window = gpui_kit::open_window(main_window_options(bounds), cx, |window, cx| {
         let integration = ShellIntegration::new(
             app::tray::update_shortcut,
             app::tray::update_quick_capture_shortcut,
@@ -142,12 +140,12 @@ fn create_main_window(
             main_window_visibility,
             Arc::new(app::mcp_registration::McpAgentAccess),
         );
-        let view = AppShell::view(window, integration, cx);
-        shell = Some(view.downgrade());
-        cx.new(|cx| Root::new(view, window, cx))
-    })?;
-    let shell = shell.context("Castle window did not construct its shell")?;
-    Ok(tray::MainWindow::new(window.into(), shell))
+        AppShell::view(window, integration, cx)
+    });
+    cx.spawn(async move |_| {
+        let (window, shell) = window.await?;
+        Ok(tray::MainWindow::new(window, shell.downgrade()))
+    })
 }
 
 fn window_bounds_for_tray_restore(saved_bounds: WindowBounds) -> WindowBounds {
@@ -211,8 +209,8 @@ fn load_bundled_fonts(cx: &mut App) {
     }
 }
 
-fn init_http_client(cx: &mut App) {
-    match reqwest_client::ReqwestClient::user_agent("castle") {
+fn init_http_client(runtime: tokio::runtime::Handle, cx: &mut App) {
+    match CastleHttpClient::new("castle", runtime) {
         Ok(client) => cx.set_http_client(Arc::new(client)),
         Err(err) => eprintln!("Failed to initialize HTTP client: {err}"),
     }
@@ -249,13 +247,12 @@ fn init_themes(cx: &mut App) {
     }
 
     apply_default_theme(cx);
-    cx.refresh_windows();
 }
 
 fn apply_default_theme(cx: &mut App) {
     let theme_name = SharedString::from("Sick");
     if let Some(theme) = ThemeRegistry::global(cx).themes().get(&theme_name).cloned() {
-        Theme::global_mut(cx).apply_config(&theme);
+        Theme::update(cx, |theme_state| theme_state.apply_config(&theme));
     }
 }
 
@@ -268,10 +265,7 @@ mod tests {
     use sea_orm::Database;
     use serde::Deserialize;
 
-    use super::{
-        create_main_window, main_window_options, open_initial_window,
-        window_bounds_for_tray_restore,
-    };
+    use super::{create_main_window, main_window_options, window_bounds_for_tray_restore};
 
     #[derive(Deserialize)]
     struct ThemeSet {
@@ -287,26 +281,6 @@ mod tests {
     #[derive(Deserialize)]
     struct HighlightConfig {
         syntax: serde_json::Value,
-    }
-
-    #[test]
-    fn tray_startup_does_not_create_a_main_window() {
-        let mut creations = 0;
-        let window = open_initial_window(true, || {
-            creations += 1;
-            Ok::<_, anyhow::Error>(())
-        })
-        .expect("startup should succeed");
-
-        assert!(window.is_none());
-        assert_eq!(creations, 0);
-        let window = open_initial_window(false, || {
-            creations += 1;
-            Ok::<_, anyhow::Error>(())
-        })
-        .expect("normal startup should succeed");
-        assert_eq!(window, Some(()));
-        assert_eq!(creations, 1);
     }
 
     #[test]
@@ -339,7 +313,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn tray_restore_releases_the_shell_and_keeps_saved_maximized_geometry_windowed(
+    async fn tray_restore_releases_the_shell_and_keeps_saved_maximized_geometry_windowed(
         cx: &mut TestAppContext,
     ) {
         let tokio = tokio::runtime::Runtime::new().expect("Tokio runtime");
@@ -354,13 +328,16 @@ mod tests {
         });
         let settings_dir = tempfile::tempdir().expect("settings directory");
         let (visibility_sender, visibility) = tokio::sync::watch::channel(true);
-        let first = cx.update(|cx| {
-            cx.set_global(gpui_kit::component::Theme::default());
-            gpui_kit::init(cx);
-            cx.set_global(settings::AppSettings::load(settings_dir.path()));
-            cx.set_global(runtime::AppRuntime::new(db, PathBuf::new()));
-            create_main_window(visibility.clone(), None, cx).expect("first window")
-        });
+        let first = cx
+            .update(|cx| {
+                cx.set_global(gpui_kit::component::Theme::default());
+                gpui_kit::init(cx);
+                cx.set_global(settings::AppSettings::load(settings_dir.path()));
+                cx.set_global(runtime::AppRuntime::new(db, PathBuf::new()));
+                create_main_window(visibility.clone(), None, cx)
+            })
+            .await
+            .expect("first window");
         let original_shell = first.shell();
         let original_id = original_shell
             .upgrade()
@@ -383,10 +360,12 @@ mod tests {
             origin: point(px(92.), px(144.)),
             size: size(px(1024.), px(700.)),
         };
-        let second = cx.update(|cx| {
-            create_main_window(visibility, Some(WindowBounds::Maximized(saved_bounds)), cx)
-                .expect("restored window")
-        });
+        let second = cx
+            .update(|cx| {
+                create_main_window(visibility, Some(WindowBounds::Maximized(saved_bounds)), cx)
+            })
+            .await
+            .expect("restored window");
         assert_ne!(
             second
                 .shell()

@@ -1,3 +1,4 @@
+use calendar::CalendarDate;
 use chrono::NaiveDate;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt as _,

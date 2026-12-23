@@ -141,8 +141,8 @@ impl DocumentEditorView {
 mod tests {
     use super::*;
     use entity::note;
+    use gpui_kit::EntityInputHandler as _;
     use gpui_kit::component::input::{Enter, Position};
-    use gpui_kit::{AppContext as _, EntityInputHandler as _};
     use migration::{Migrator, MigratorTrait};
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, Database};
     use settings::AppSettings;
@@ -181,17 +181,16 @@ mod tests {
         let settings_dir =
             std::env::temp_dir().join(format!("castle-wikilink-completion-{}", std::process::id()));
         let mut editor_view = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(settings_dir));
             cx.set_global(AppRuntime::new(Arc::new(db), PathBuf::new()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = DocumentEditorView::view(source_id, window, cx);
-                editor_view = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("completion test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = DocumentEditorView::view(source_id, window, cx);
+            editor_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let view = editor_view.expect("document editor should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);

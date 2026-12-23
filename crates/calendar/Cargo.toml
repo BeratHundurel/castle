@@ -9,6 +9,7 @@ gpui-kit.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 chrono.workspace = true
+jiff.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

@@ -10,13 +10,16 @@ use storage::workspace::api::{
     CreateBoardPropertyInput, CreateBoardPropertyOptionInput, CreateEntryInput, CreateListInput,
     CreateNoteInput, CreateProjectInput, CreateRecurringTaskInput, EntryDetail, EntryInput,
     EntryPropertyValueDetail, LabelDetail, ListDetail, MoveEntryInput, MoveNoteInput, NoteDetail,
-    NoteInput, NoteLinksDetail, NoteSummary, NoteWorkspaceRelationInput, ProjectBoardsInput,
-    ProjectNotesInput, ProjectSummary, RecurringTaskInput, RecurringTasksInput, RelatedItemDetail,
-    RenameBoardInput, RenameListInput, RenameProjectInput, RunWorkflowInput, SaveWorkflowInput,
-    SearchEntriesInput, SearchNotesInput, SetEntryLabelInput, SetEntryLifecycleInput,
-    SetEntryPropertyInput, SetEntryReminderInput, SetEntryScheduleInput, SetListWorkflowRoleInput,
+    NoteInput, NoteLinksDetail, NoteWorkspaceRelationInput, ProjectBoardsInput, ProjectNotesInput,
+    ProjectSummary, RecurringTaskInput, RecurringTasksInput, RelatedItemDetail, RenameBoardInput,
+    RenameListInput, RenameProjectInput, RunWorkflowInput, SaveWorkflowInput, SearchEntriesInput,
+    SearchNotesInput, SetEntryLabelInput, SetEntryLifecycleInput, SetEntryPropertyInput,
+    SetEntryReminderInput, SetEntryScheduleInput, SetListWorkflowRoleInput,
     UpdateChecklistItemInput, UpdateEntryInput, UpdateNoteInput, WorkflowInput, WorkflowRunsInput,
     WorkspaceRelationsInput,
+};
+use storage::workspace::api::{
+    GetNotesInput, NoteContent, NoteContentInput, NoteReadResult, NotesPage,
 };
 use storage::{MutationOrigin, Store};
 
@@ -469,18 +472,18 @@ impl CastleServer {
     }
 
     #[tool(
-        description = "List active Castle notes with project context and stable IDs",
+        description = "List active Castle note summaries in ascending ID order, without loading content. Defaults to 20 items (maximum 50). Pass next_after_id as after_id with the same project filter until null",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_notes(
         &self,
         Parameters(input): Parameters<ProjectNotesInput>,
-    ) -> Json<ToolResponse<Vec<NoteSummary>>> {
-        response_vec(self.store.list_notes(input.project_id, input.limit).await)
+    ) -> Json<ToolResponse<NotesPage>> {
+        response(self.store.list_notes(input).await)
     }
 
     #[tool(
-        description = "Read a Castle note's current content and metadata",
+        description = "Read a Castle note's full current content and metadata. For bounded content-only reads use get_note_content; for up to five notes use get_notes",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_note(
@@ -488,6 +491,28 @@ impl CastleServer {
         Parameters(input): Parameters<NoteInput>,
     ) -> Json<ToolResponse<NoteDetail>> {
         response(self.store.get_note(input.note_id).await)
+    }
+
+    #[tool(
+        description = "Read a bounded Castle note content chunk without file paths, project metadata, or relationships. Defaults to 4000 Unicode characters (maximum 8000). Pass next_offset as offset until null; restart if the note changes between reads",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_note_content(
+        &self,
+        Parameters(input): Parameters<NoteContentInput>,
+    ) -> Json<ToolResponse<NoteContent>> {
+        response(self.store.get_note_content(input).await)
+    }
+
+    #[tool(
+        description = "Read compact content chunks for one to five distinct notes in request order. Defaults to 2000 Unicode characters per note (maximum 4000). Each item has data or an error; continue long notes with get_note_content using next_offset",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_notes(
+        &self,
+        Parameters(input): Parameters<GetNotesInput>,
+    ) -> Json<ToolResponse<Vec<NoteReadResult>>> {
+        response_vec(self.store.get_notes(input).await)
     }
 
     #[tool(
@@ -553,14 +578,14 @@ impl CastleServer {
     }
 
     #[tool(
-        description = "Search active Castle notes by title or cached content",
+        description = "Search active Castle note titles or cached content, returning summaries in ascending ID order. Defaults to 20 items (maximum 50). Pass next_after_id as after_id with the same query and project filter until null",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_notes(
         &self,
         Parameters(input): Parameters<SearchNotesInput>,
-    ) -> Json<ToolResponse<Vec<NoteSummary>>> {
-        response_vec(self.store.search_notes(input).await)
+    ) -> Json<ToolResponse<NotesPage>> {
+        response(self.store.search_notes(input).await)
     }
 
     #[tool(
@@ -821,7 +846,7 @@ mod tests {
     use std::collections::HashSet;
 
     use anyhow::Result;
-    use rmcp::ServiceExt;
+    use rmcp::{ServiceExt, model::CallToolRequestParams};
     use storage::StoreOptions;
 
     use super::*;
@@ -830,6 +855,17 @@ mod tests {
     async fn protocol_client_discovers_castle_tools() -> Result<()> {
         let store =
             Store::connect(StoreOptions::new("sqlite::memory:").connection_pool(1, 1)).await?;
+        let mut note_ids = Vec::new();
+        for index in 0..23 {
+            let note = store
+                .create_note(CreateNoteInput {
+                    title: format!("Protocol note {index}"),
+                    content: "Hello 🏰 café".to_string(),
+                    project_id: None,
+                })
+                .await?;
+            note_ids.push(note.id);
+        }
         let server = CastleServer::new(store);
         let (client_transport, server_transport) = tokio::io::duplex(64 * 1024);
 
@@ -871,6 +907,8 @@ mod tests {
             "move_entry",
             "list_notes",
             "get_note",
+            "get_note_content",
+            "get_notes",
             "get_note_links",
             "list_workspace_relations",
             "link_note_to_workspace_item",
@@ -911,6 +949,89 @@ mod tests {
             schema["$defs"]["EntryLifecycleState"]["enum"],
             serde_json::json!(["open", "completed", "cancelled"])
         );
+
+        let notes_tool = tools
+            .iter()
+            .find(|tool| tool.name == "list_notes")
+            .ok_or_else(|| anyhow::anyhow!("list_notes is missing"))?;
+        let schema = serde_json::Value::Object(notes_tool.input_schema.as_ref().clone());
+        assert_eq!(schema["properties"]["limit"]["maximum"], 50);
+        assert_eq!(schema["properties"]["limit"]["minimum"], 1);
+        assert!(schema["properties"].get("after_id").is_some());
+
+        let first = client
+            .call_tool(
+                CallToolRequestParams::new("list_notes").with_arguments(serde_json::Map::new()),
+            )
+            .await?;
+        let first = first
+            .structured_content
+            .ok_or_else(|| anyhow::anyhow!("missing page response"))?;
+        assert_eq!(first["success"], true);
+        assert_eq!(first["data"]["items"].as_array().map(Vec::len), Some(20));
+        assert_eq!(first["data"]["next_after_id"], note_ids[19]);
+        let second = client
+            .call_tool(CallToolRequestParams::new("list_notes").with_arguments(
+                serde_json::Map::from_iter([(
+                    "after_id".to_string(),
+                    first["data"]["next_after_id"].clone(),
+                )]),
+            ))
+            .await?;
+        let second = second
+            .structured_content
+            .ok_or_else(|| anyhow::anyhow!("missing next page"))?;
+        assert_eq!(second["data"]["items"].as_array().map(Vec::len), Some(3));
+        assert_eq!(second["data"]["items"][0]["id"], note_ids[20]);
+        assert!(second["data"]["next_after_id"].is_null());
+
+        let bulk = client
+            .call_tool(CallToolRequestParams::new("get_notes").with_arguments(
+                serde_json::Map::from_iter([
+                    (
+                        "note_ids".to_string(),
+                        serde_json::json!([note_ids[0], 999999]),
+                    ),
+                    ("max_chars".to_string(), serde_json::json!(7)),
+                ]),
+            ))
+            .await?;
+        let bulk = bulk
+            .structured_content
+            .ok_or_else(|| anyhow::anyhow!("missing bulk response"))?;
+        assert_eq!(bulk["success"], true);
+        assert_eq!(bulk["data"][0]["data"]["content"], "Hello 🏰");
+        assert_eq!(bulk["data"][0]["data"]["next_offset"], 7);
+        assert!(bulk["data"][0]["data"].get("file_path").is_none());
+        assert!(bulk["data"][0]["data"].get("related_items").is_none());
+        assert!(bulk["data"][1]["error"].is_string());
+
+        let chunk = client
+            .call_tool(
+                CallToolRequestParams::new("get_note_content").with_arguments(
+                    serde_json::Map::from_iter([
+                        ("note_id".to_string(), serde_json::json!(note_ids[0])),
+                        ("offset".to_string(), serde_json::json!(7)),
+                    ]),
+                ),
+            )
+            .await?;
+        let chunk = chunk
+            .structured_content
+            .ok_or_else(|| anyhow::anyhow!("missing content response"))?;
+        assert_eq!(chunk["data"]["content"], " café");
+        assert!(chunk["data"]["next_offset"].is_null());
+
+        let invalid = client
+            .call_tool(CallToolRequestParams::new("list_notes").with_arguments(
+                serde_json::Map::from_iter([("limit".to_string(), serde_json::json!(100))]),
+            ))
+            .await?;
+        let invalid = invalid
+            .structured_content
+            .ok_or_else(|| anyhow::anyhow!("missing error response"))?;
+        assert_eq!(invalid["success"], false);
+        assert!(invalid["error"].is_string());
 
         client.cancel().await?;
         server_task.abort();

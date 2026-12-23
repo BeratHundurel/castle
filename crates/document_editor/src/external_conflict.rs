@@ -10,7 +10,7 @@ use gpui_kit::component::{
     dialog::{DialogClose, DialogDescription, DialogFooter, DialogHeader, DialogTitle},
     h_flex,
     notification::Notification,
-    scroll::ScrollableElement as _,
+    scroll::Scrollbar,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,6 +22,70 @@ use super::{DocumentEditorView, SaveState, state::ExternalFileConflict};
 const MONITOR_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_VISIBLE_DIFF_ROWS: usize = 1_500;
 const MAX_VISIBLE_LINE_CHARS: usize = 240;
+const DIFF_CONTEXT_LINES: usize = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DiffPresentationRow {
+    Content(text_diff::DiffRow),
+    Omitted(usize),
+}
+
+fn local_content_matches_external(local: &str, external: Option<&str>) -> bool {
+    external.is_some_and(|external| external == local)
+}
+
+fn diff_rows_with_context(
+    rows: &[text_diff::DiffRow],
+    context_lines: usize,
+) -> Vec<DiffPresentationRow> {
+    let mut ranges = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.is_changed())
+        .map(|(index, _)| {
+            (
+                index.saturating_sub(context_lines),
+                index
+                    .saturating_add(context_lines)
+                    .min(rows.len().saturating_sub(1)),
+            )
+        })
+        .collect::<Vec<_>>();
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    let mut merged_ranges: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some((_, previous_end)) = merged_ranges.last_mut()
+            && start <= previous_end.saturating_add(1)
+        {
+            *previous_end = (*previous_end).max(end);
+        } else {
+            merged_ranges.push((start, end));
+        }
+    }
+
+    let mut result = Vec::new();
+    let mut cursor = 0usize;
+    for (start, end) in merged_ranges {
+        if cursor < start {
+            result.push(DiffPresentationRow::Omitted(start - cursor));
+        }
+        result.extend(
+            rows[cursor.max(start)..=end]
+                .iter()
+                .cloned()
+                .map(DiffPresentationRow::Content),
+        );
+        cursor = end.saturating_add(1);
+    }
+    if cursor < rows.len() {
+        result.push(DiffPresentationRow::Omitted(rows.len() - cursor));
+    }
+    result
+}
 
 impl DocumentEditorView {
     pub(super) fn start_external_file_monitor(
@@ -142,7 +206,7 @@ impl DocumentEditorView {
                     .min_w_0()
                     .text_sm()
                     .text_color(cx.theme().foreground)
-                    .child("This file changed on disk while Castle has local edits."),
+                    .child("The file on disk changed while Castle was open. Review both versions before choosing what to keep."),
             )
             .child(
                 Button::new("review-external-file-conflict")
@@ -161,6 +225,13 @@ impl DocumentEditorView {
         external: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if local_content_matches_external(&local, external.as_deref())
+            && self.editor.read(cx).value().as_ref() == local.as_str()
+        {
+            self.clear_matching_external_file_conflict(local, cx);
+            return;
+        }
+
         if self.persistence.external_file_base_content.is_none() {
             self.persistence.external_file_base_content = Some(base.clone());
         }
@@ -171,6 +242,43 @@ impl DocumentEditorView {
             external: external.map(SharedString::from),
         });
         self.persistence.save_state = SaveState::Conflict;
+        cx.notify();
+    }
+
+    fn clear_matching_external_file_conflict(&mut self, content: String, cx: &mut Context<Self>) {
+        self.invalidate_auto_save();
+        self.persistence.external_file_is_missing = false;
+        self.persistence.external_file_base_content = Some(content.clone());
+        self.persistence.external_file_conflict = None;
+        self.persistence.save_state = SaveState::Saved;
+
+        let epoch = self.persistence.auto_save_epoch;
+        let app_runtime = cx.global::<AppRuntime>().clone();
+        let db = app_runtime.store();
+        let note_id = self.note_id;
+        cx.spawn(async move |this, cx| {
+            let result = app_runtime
+                .spawn_tokio(cx.background_executor(), async move {
+                    storage::note::documents::accept_external_document_content(
+                        &db, note_id, content,
+                    )
+                    .await
+                })
+                .await;
+            let error = match result {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => format!("Could not synchronize the matching external file: {error}"),
+            };
+            this.update(cx, |this, cx| {
+                if this.persistence.auto_save_epoch == epoch {
+                    this.persistence.save_state = SaveState::Error(error.into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -185,7 +293,7 @@ impl DocumentEditorView {
         self.persistence.external_file_conflict = None;
         self.persistence.is_loading = false;
         self.persistence.load_error = None;
-        self.persistence.auto_save_epoch = self.persistence.auto_save_epoch.saturating_add(1);
+        self.invalidate_auto_save();
         self.persistence.save_state = SaveState::Saved;
         self.apply_external_editor_content(&content, window, cx);
         cx.notify();
@@ -227,9 +335,31 @@ impl DocumentEditorView {
         let description = if disk_missing {
             "Castle has a local draft, but the file is missing from disk. Choose whether to restore it or accept the deletion."
         } else {
-            "Compare Castle’s draft with the file on disk, then choose which content to keep."
+            "Castle’s draft and the file on disk differ. Changed lines are shown with nearby context."
         };
-        let is_truncated = rows.len() > MAX_VISIBLE_DIFF_ROWS;
+        if !disk_missing && !rows.iter().any(text_diff::DiffRow::is_changed) {
+            self.clear_matching_external_file_conflict(conflict.local.to_string(), cx);
+            window.push_notification(
+                Notification::info(
+                    "Castle and disk already match. The stale conflict was cleared.",
+                ),
+                cx,
+            );
+            return;
+        }
+
+        let changed_rows = rows.iter().filter(|row| row.is_changed()).count();
+        let removed_count = rows
+            .iter()
+            .filter(|row| row.old.is_some() && row.new.is_none())
+            .count();
+        let added_count = rows
+            .iter()
+            .filter(|row| row.old.is_none() && row.new.is_some())
+            .count();
+        let rows = diff_rows_with_context(&rows, DIFF_CONTEXT_LINES);
+        let is_truncated =
+            changed_rows > MAX_VISIBLE_DIFF_ROWS || rows.len() > MAX_VISIBLE_DIFF_ROWS;
         let rows = rows
             .into_iter()
             .take(MAX_VISIBLE_DIFF_ROWS)
@@ -240,6 +370,7 @@ impl DocumentEditorView {
         let removed_marker = status.error(cx);
         let added_marker = status.success(cx);
         let editor = cx.entity();
+        let diff_scroll = ScrollHandle::new();
 
         window.open_dialog(cx, move |dialog, _, cx| {
             dialog
@@ -255,82 +386,121 @@ impl DocumentEditorView {
                         .py_3()
                         .child(
                             h_flex()
-                                .gap_2()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(cx.theme().muted_foreground)
-                                .child(div().flex_1().child("CASTLE"))
-                                .child(div().flex_1().child(if disk_missing {
-                                    "ON DISK · FILE MISSING"
-                                } else {
-                                    "ON DISK"
-                                })),
+                                .child(
+                                    h_flex().flex_1().gap_2().child("Castle").child(
+                                        div().px_2().py_0p5().rounded_md()
+                                            .bg(removed).text_color(removed_marker)
+                                            .child(format!("− {} removed", line_count_label(removed_count))),
+                                    ),
+                                )
+                                .child(
+                                    h_flex().flex_1().gap_2()
+                                        .child(if disk_missing { "On disk · File missing" } else { "On disk" })
+                                        .child(
+                                            div().px_2().py_0p5().rounded_md()
+                                                .bg(added).text_color(added_marker)
+                                                .child(format!("+ {} added", line_count_label(added_count))),
+                                        ),
+                                ),
                         )
                         .child(
-                            v_flex()
-                                .id("external-file-diff-rows")
-                                .max_h(px(420.))
-                                .overflow_y_scrollbar()
+                            div()
+                                .relative()
                                 .border_1()
                                 .border_color(cx.theme().border)
+                                .child(v_flex()
+                                .id("external-file-diff-rows")
+                                .debug_selector(|| "external-file-diff-viewport".to_string())
+                                .max_h(px(420.))
+                                .overflow_y_scroll()
+                                .track_scroll(&diff_scroll)
                                 .children(rows.iter().cloned().enumerate().map(|(index, row)| {
-                                    let old = row.old.as_deref().unwrap_or("");
-                                    let new = row.new.as_deref().unwrap_or("");
-                                    let old_color = row.old.is_some() && row.new.is_none();
-                                    let new_color = row.old.is_none() && row.new.is_some();
-                                    h_flex()
-                                        .id(("external-file-diff-row", index))
-                                        .w_full()
-                                        .items_start()
-                                        .text_xs()
-                                        .font_family("monospace")
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .px_2()
-                                                .py(px(2.))
-                                                .when(old_color, |this| this.bg(removed))
+                                    match row {
+                                        DiffPresentationRow::Omitted(count) => div()
+                                            .id(("external-file-diff-omitted", index))
+                                            .w_full()
+                                            .flex_none()
+                                            .justify_center()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("··· {} unchanged ···", line_count_label(count)))
+                                            .into_any_element(),
+                                        DiffPresentationRow::Content(row) => {
+                                            let old = row.old.as_deref().unwrap_or("");
+                                            let new = row.new.as_deref().unwrap_or("");
+                                            let old_color = row.old.is_some() && row.new.is_none();
+                                            let new_color = row.old.is_none() && row.new.is_some();
+                                            h_flex()
+                                                .id(("external-file-diff-row", index))
+                                                .debug_selector(move || format!("external-file-diff-row-{index}"))
+                                                .w_full()
+                                                .items_start()
+                                                .flex_none()
+                                                .text_xs()
+                                                .line_height(relative(1.4))
+                                                .font_family("monospace")
                                                 .child(
-                                                    h_flex()
-                                                        .gap_1()
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .overflow_hidden()
+                                                        .when(old_color, |this| this.bg(removed))
                                                         .child(
-                                                            div()
-                                                                .w(px(12.))
-                                                                .flex_none()
-                                                                .when(old_color, |this| {
-                                                                    this.text_color(removed_marker)
-                                                                        .font_weight(FontWeight::BOLD)
-                                                                })
-                                                                .child(if old_color { "−" } else { " " }),
-                                                        )
-                                                        .child(visible_diff_line(old)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .px_2()
-                                                .py(px(2.))
-                                                .when(new_color, |this| this.bg(added))
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .w_3()
+                                                                        .flex_none()
+                                                                        .when(old_color, |this| {
+                                                                            this.text_color(removed_marker)
+                                                                                .font_weight(FontWeight::BOLD)
+                                                                        })
+                                                                        .child(if old_color { "−" } else { " " }),
+                                                                )
+                                                                .child(div().flex_1().min_w_0().truncate().child(visible_diff_line(old))),
+                                                        ),
+                                                )
                                                 .child(
-                                                    h_flex()
-                                                        .gap_1()
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .overflow_hidden()
+                                                        .when(new_color, |this| this.bg(added))
                                                         .child(
-                                                            div()
-                                                                .w(px(12.))
-                                                                .flex_none()
-                                                                .when(new_color, |this| {
-                                                                    this.text_color(added_marker)
-                                                                        .font_weight(FontWeight::BOLD)
-                                                                })
-                                                                .child(if new_color { "+" } else { " " }),
-                                                        )
-                                                        .child(visible_diff_line(new)),
-                                                ),
-                                        )
-                                })),
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .w_3()
+                                                                        .flex_none()
+                                                                        .when(new_color, |this| {
+                                                                            this.text_color(added_marker)
+                                                                                .font_weight(FontWeight::BOLD)
+                                                                        })
+                                                                        .child(if new_color { "+" } else { " " }),
+                                                                )
+                                                                .child(div().flex_1().min_w_0().truncate().child(visible_diff_line(new))),
+                                                        ),
+                                                )
+                                                .into_any_element()
+                                        }
+                                    }
+                                })))
+                                .child(
+                                    div().absolute().inset_0()
+                                        .debug_selector(|| "external-file-diff-scrollbar".to_string())
+                                        .child(Scrollbar::vertical(&diff_scroll)
+                                            .id("external-file-diff-scrollbar")),
+                                ),
                         )
                         .when(is_truncated, |this| {
                             this.child(
@@ -422,6 +592,7 @@ impl DocumentEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_auto_save();
         let Some(path) = self.persistence.current_path.clone() else {
             return;
         };
@@ -530,6 +701,7 @@ impl DocumentEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_auto_save();
         let Some(path) = self.persistence.current_path.clone() else {
             return;
         };
@@ -603,8 +775,7 @@ impl DocumentEditorView {
                         this.persistence.external_file_is_missing = true;
                         this.persistence.external_file_base_content = None;
                         this.persistence.external_file_conflict = None;
-                        this.persistence.auto_save_epoch =
-                            this.persistence.auto_save_epoch.saturating_add(1);
+                        this.invalidate_auto_save();
                         this.persistence.save_state = SaveState::Missing;
                         cx.notify();
                     })
@@ -637,6 +808,7 @@ impl DocumentEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_auto_save();
         let Some(path) = self.persistence.current_path.clone() else {
             return;
         };
@@ -776,6 +948,8 @@ impl DocumentEditorView {
 }
 
 fn visible_diff_line(line: &str) -> String {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
     let mut visible = line
         .chars()
         .take(MAX_VISIBLE_LINE_CHARS)
@@ -784,4 +958,72 @@ fn visible_diff_line(line: &str) -> String {
         visible.push('…');
     }
     visible
+}
+
+fn line_count_label(count: usize) -> String {
+    format!("{count} line{}", if count == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+#[path = "tests/external_conflict_scroll.rs"]
+mod scroll_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DiffPresentationRow, diff_rows_with_context, local_content_matches_external,
+        visible_diff_line,
+    };
+
+    #[test]
+    fn diff_preview_removes_line_endings_without_removing_indentation() {
+        assert_eq!(visible_diff_line("  value\n"), "  value");
+        assert_eq!(visible_diff_line("  value\r\n"), "  value");
+        assert_eq!(visible_diff_line("  value  "), "  value  ");
+        assert_eq!(visible_diff_line("\n"), "");
+    }
+
+    #[test]
+    fn diff_preview_truncates_unicode_after_removing_line_endings() {
+        let line = "é".repeat(super::MAX_VISIBLE_LINE_CHARS);
+        assert_eq!(visible_diff_line(&format!("{line}\r\n")), line);
+        assert_eq!(visible_diff_line(&format!("{line}é\n")), format!("{line}…"));
+    }
+
+    #[test]
+    fn diff_presentation_brings_changes_forward_and_collapses_unchanged_lines() {
+        let rows = text_diff::diff(
+            "one\ntwo\nthree\nold value\nfive\nsix\nseven\n",
+            "one\ntwo\nthree\nnew value\nfive\nsix\nseven\n",
+        );
+
+        let visible = diff_rows_with_context(&rows, 1);
+
+        assert_eq!(visible.first(), Some(&DiffPresentationRow::Omitted(2)));
+        assert_eq!(visible.last(), Some(&DiffPresentationRow::Omitted(2)));
+        assert!(visible.iter().any(|row| matches!(
+            row,
+            DiffPresentationRow::Content(row) if row.is_changed()
+        )));
+    }
+
+    #[test]
+    fn diff_presentation_has_no_rows_when_contents_match() {
+        let rows = text_diff::diff("same\n", "same\n");
+
+        assert!(diff_rows_with_context(&rows, 2).is_empty());
+    }
+
+    #[test]
+    fn local_content_matching_disk_is_not_a_conflict() {
+        assert!(local_content_matches_external(
+            "disk version",
+            Some("disk version")
+        ));
+        assert!(!local_content_matches_external(
+            "local version",
+            Some("disk version")
+        ));
+        assert!(!local_content_matches_external("", None));
+    }
 }

@@ -53,7 +53,7 @@ impl BoardView {
             .items_stretch()
             .justify_end()
             .bg(theme.overlay.opacity(0.72))
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close_entry_dialog(cx)),
@@ -72,7 +72,7 @@ impl BoardView {
                     .bg(theme.popover)
                     .text_color(theme.popover_foreground)
                     .shadow_lg()
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.render_entry_detail_header(selected_entry, cx))
                     .child(self.render_entry_detail_body(selected_entry, cx))

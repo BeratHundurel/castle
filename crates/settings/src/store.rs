@@ -332,7 +332,6 @@ impl AppSettings {
             settings.values.font_family = font_family.to_string();
             settings.values.font_family_customized = true;
         });
-        cx.refresh_windows();
     }
 
     pub fn set_font_size(font_size: f64, cx: &mut App) {
@@ -340,7 +339,6 @@ impl AppSettings {
         Self::update(cx, |settings| {
             settings.values.font_size = font_size;
         });
-        cx.refresh_windows();
     }
 
     pub fn set_radius(radius: f64, cx: &mut App) {
@@ -349,7 +347,6 @@ impl AppSettings {
             settings.values.radius = radius;
             settings.values.radius_customized = true;
         });
-        cx.refresh_windows();
     }
 
     pub fn set_scrollbar_show(value: SharedString, cx: &mut App) {
@@ -357,7 +354,6 @@ impl AppSettings {
         Self::update(cx, |settings| {
             settings.values.scrollbar_show = value.to_string();
         });
-        cx.refresh_windows();
     }
 
     pub fn editor_font_family(cx: &App) -> SharedString {
@@ -373,7 +369,6 @@ impl AppSettings {
         Self::update(cx, |settings| {
             settings.values.editor_font_family = font_family.to_string();
         });
-        cx.refresh_windows();
     }
 
     pub fn set_editor_font_size(font_size: f64, cx: &mut App) {
@@ -381,7 +376,6 @@ impl AppSettings {
         Self::update(cx, |settings| {
             settings.values.editor_font_size = font_size;
         });
-        cx.refresh_windows();
     }
 
     pub fn editor_font_size(cx: &App) -> f64 {
@@ -744,81 +738,86 @@ fn normalize_font_family(font_family: &str, default: &str) -> String {
     }
 }
 
-fn apply_theme_name(
-    theme_name: &str,
-    cx: &mut App,
-) -> Option<std::rc::Rc<gpui_kit::component::ThemeConfig>> {
-    let theme_name = SharedString::from(theme_name);
-    let theme_config = ThemeRegistry::global(cx)
-        .themes()
-        .get(&theme_name)
-        .cloned()?;
-
-    Theme::global_mut(cx).apply_config(&theme_config);
-    Some(theme_config)
-}
-
 fn apply_values_to_theme(values: &StoredSettings, cx: &mut App) {
-    let theme_config = apply_theme_name(&values.theme_name, cx);
+    let theme_name = SharedString::from(values.theme_name.as_str());
+    let theme_config = ThemeRegistry::global(cx).themes().get(&theme_name).cloned();
     let theme_font_family = theme_config
         .as_ref()
         .and_then(|theme_config| theme_config.font_family.as_ref());
 
-    if values.font_family_customized
+    let set_font_family = values.font_family_customized
         || values.font_family != DEFAULT_FONT_FAMILY
-        || theme_font_family.is_none()
-    {
-        apply_font_family(&values.font_family, cx);
-    }
+        || theme_font_family.is_none();
 
-    // Keep focus on the control's existing 1px border; the kit's outer ring
-    // is too prominent for Castle's compact surfaces.
-    Theme::global_mut(cx).focus_ring = false;
-    apply_font_size(values.font_size, cx);
     let theme_radius = theme_config
         .as_ref()
         .and_then(|theme_config| theme_config.radius);
 
-    if values.radius_customized || values.radius != DEFAULT_RADIUS || theme_radius.is_none() {
-        apply_radius(values.radius, cx);
-    }
+    let set_radius =
+        values.radius_customized || values.radius != DEFAULT_RADIUS || theme_radius.is_none();
 
-    apply_scrollbar_show(&values.scrollbar_show, cx);
-    apply_editor_font_family(&values.editor_font_family, cx);
-    apply_editor_font_size(values.editor_font_size, cx);
-    Theme::sync_base(cx);
-    cx.refresh_windows();
+    Theme::update(cx, |theme| {
+        if let Some(theme_config) = &theme_config {
+            theme.apply_config(theme_config);
+        }
+        if set_font_family {
+            theme.font_family = SharedString::from(values.font_family.as_str());
+        }
+        // Keep focus on the control's existing 1px border; the kit's outer ring
+        // is too prominent for Castle's compact surfaces.
+        theme.focus_ring = false;
+        theme.font_size = px(values.font_size as f32);
+        if set_radius {
+            let radius = px(values.radius as f32);
+            theme.radius = radius;
+            theme.radius_lg = if radius > px(0.) {
+                radius + px(2.)
+            } else {
+                px(0.)
+            };
+        }
+        theme.scrollbar_mode = scrollbar_show_from_key(&values.scrollbar_show);
+        theme.mono_font_family = SharedString::from(values.editor_font_family.as_str());
+        theme.mono_font_size = px(values.editor_font_size as f32);
+    });
 }
 
 fn apply_font_family(font_family: &str, cx: &mut App) {
-    Theme::global_mut(cx).font_family = SharedString::from(font_family);
+    Theme::update(cx, |theme| {
+        theme.font_family = SharedString::from(font_family)
+    });
 }
 
 fn apply_font_size(font_size: f64, cx: &mut App) {
-    Theme::global_mut(cx).font_size = px(font_size as f32);
+    Theme::update(cx, |theme| theme.font_size = px(font_size as f32));
 }
 
 fn apply_radius(radius: f64, cx: &mut App) {
     let radius = px(radius as f32);
-    let theme = Theme::global_mut(cx);
-    theme.radius = radius;
-    theme.radius_lg = if radius > px(0.) {
-        radius + px(2.)
-    } else {
-        px(0.)
-    };
+    Theme::update(cx, |theme| {
+        theme.radius = radius;
+        theme.radius_lg = if radius > px(0.) {
+            radius + px(2.)
+        } else {
+            px(0.)
+        };
+    });
 }
 
 fn apply_scrollbar_show(value: &str, cx: &mut App) {
-    Theme::global_mut(cx).scrollbar_mode = scrollbar_show_from_key(value);
+    Theme::update(cx, |theme| {
+        theme.scrollbar_mode = scrollbar_show_from_key(value)
+    });
 }
 
 fn apply_editor_font_family(font_family: &str, cx: &mut App) {
-    Theme::global_mut(cx).mono_font_family = SharedString::from(font_family);
+    Theme::update(cx, |theme| {
+        theme.mono_font_family = SharedString::from(font_family)
+    });
 }
 
 fn apply_editor_font_size(font_size: f64, cx: &mut App) {
-    Theme::global_mut(cx).mono_font_size = px(font_size as f32);
+    Theme::update(cx, |theme| theme.mono_font_size = px(font_size as f32));
 }
 
 pub fn scrollbar_show_key(show: ScrollbarMode) -> SharedString {

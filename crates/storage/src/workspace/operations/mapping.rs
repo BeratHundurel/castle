@@ -1,18 +1,5 @@
 use super::*;
 
-pub(super) fn note_summary(note: note::Model, projects: &HashMap<i64, String>) -> NoteSummary {
-    NoteSummary {
-        id: note.id,
-        title: note.title,
-        project_id: note.project_id,
-        project_name: note
-            .project_id
-            .and_then(|project_id| projects.get(&project_id).cloned()),
-        is_pinned: note.is_pinned,
-        updated_at: note.updated_at,
-    }
-}
-
 pub(super) fn label_detail(label: board_label::Model) -> LabelDetail {
     LabelDetail {
         id: label.id,

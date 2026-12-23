@@ -1,4 +1,4 @@
-//! Shared measurement primitives for Castle's test binaries.
+//! Shared fixtures and measurement primitives for Castle's test binaries.
 //!
 //! Add this crate only as a development dependency. A final test binary may
 //! contain only one global allocator, so consumers must remove any local
@@ -10,6 +10,8 @@ use std::{
     marker::PhantomData,
     rc::Rc,
 };
+
+pub mod fixtures;
 
 /// System allocator wrapper that tracks allocations independently per thread.
 pub struct TrackingAllocator;

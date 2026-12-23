@@ -70,6 +70,8 @@ impl AppShell {
                         .debug_selector(|| "title-bar-tabs-viewport".to_string())
                         .w_0()
                         .flex_1()
+                        // A percentage basis counts the tabs toward the title bar's min-content width.
+                        .flex_basis(gpui_kit::rems(0.))
                         .min_w_0()
                         .overflow_hidden()
                         .child(self.render_tabs(cx)),
@@ -108,14 +110,6 @@ impl AppShell {
         else {
             return div().into_any_element();
         };
-
-        if let OpenTabKind::Board { navigation, .. } = active_kind {
-            return if navigation.read(cx).is_board(cx) {
-                self.render_document_export_controls(cx)
-            } else {
-                div().into_any_element()
-            };
-        }
 
         if let OpenTabKind::Settings { view } = active_kind {
             return self
@@ -180,7 +174,6 @@ impl AppShell {
                         ))
                     }),
             )
-            .child(self.render_document_export_controls(cx))
             .child(
                 Button::new("title-save-note")
                     .icon(IconName::Check)
@@ -341,8 +334,7 @@ impl Focusable for AppShell {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dialog_layer = Root::render_dialog_layer(window, cx);
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let command_palette_open = self.command_palette.read(cx).is_open();
         let zen_mode = self
@@ -355,6 +347,30 @@ impl Render for AppShell {
             .key_context("AppShell")
             .size_full()
             .overflow_hidden()
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape"
+                        && window.has_active_dialog(cx)
+                        && dialog_focus_is_outside_trap(window, cx)
+                        && this
+                            .settings_view
+                            .update(cx, |settings, cx| settings.close_on_escape(window, cx))
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                if window.has_active_dialog(cx)
+                    && dialog_focus_is_outside_trap(window, cx)
+                    && this
+                        .settings_view
+                        .update(cx, |settings, cx| settings.close_on_escape(window, cx))
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, action: &NewTabAction, window, cx| {
                 this.on_new_tab_action(action, window, cx);
             }))
@@ -434,7 +450,16 @@ impl Render for AppShell {
                 }),
             )
             .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
-                if this.close_active_related_note_picker(window, cx) {
+                if window.has_active_dialog(cx) {
+                    if dialog_focus_is_outside_trap(window, cx) {
+                        let handled = this
+                            .settings_view
+                            .update(cx, |settings, cx| settings.close_on_escape(window, cx));
+                        if handled {
+                            cx.stop_propagation();
+                        }
+                    }
+                } else if this.close_active_related_note_picker(window, cx) {
                     cx.stop_propagation();
                 } else {
                     this.on_close_command_palette_action(window, cx);
@@ -492,10 +517,14 @@ impl Render for AppShell {
                     )
                     .when(command_palette_open, |this| {
                         this.child(self.command_palette.clone())
-                    })
-                    .children(dialog_layer),
+                    }),
             )
     }
+}
+
+fn dialog_focus_is_outside_trap(window: &Window, cx: &App) -> bool {
+    gpui_kit::base::active_focus_trap(window, cx)
+        .is_none_or(|trap| !trap.contains_focused(window, cx))
 }
 
 fn tab_label(tab: &OpenTab, cx: &mut Context<AppShell>) -> SharedString {
@@ -636,8 +665,7 @@ mod tests {
             })
             .expect("preview test database should initialize");
 
-        let mut shell = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             let mut settings = settings::AppSettings::load(directory.path());
@@ -648,12 +676,12 @@ mod tests {
                 Arc::new(db),
                 directory.path().to_path_buf(),
             ));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = AppShell::view(window, test_shell_integration(), cx);
-                shell = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("preview test window should open")
+        });
+        let mut shell = None;
+        let window = cx.add_window(|window, cx| {
+            let view = AppShell::view(window, test_shell_integration(), cx);
+            shell = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let shell = shell.expect("app shell should exist");
         let note_view =
@@ -702,17 +730,16 @@ mod tests {
         let app_db = runtime::AppRuntime::new(Arc::new(db), PathBuf::new());
 
         let mut shell = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(settings::AppSettings::load(settings_dir));
             cx.set_global(app_db);
-            cx.open_window(Default::default(), |window, cx| {
-                let view = AppShell::view(window, test_shell_integration(), cx);
-                shell = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("tab layout test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = AppShell::view(window, test_shell_integration(), cx);
+            shell = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let shell = shell.expect("app shell should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);

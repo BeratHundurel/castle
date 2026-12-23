@@ -23,6 +23,7 @@ use std::{
     sync::Arc,
 };
 
+use calendar::CalendarDate;
 use gpui_kit::component::calendar::Date;
 use gpui_kit::component::date_picker::{DatePickerEvent, DatePickerState};
 use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
@@ -107,6 +108,7 @@ pub enum BoardDestination {
 
 #[derive(Clone, Debug)]
 pub enum BoardViewEvent {
+    Export(workspace::DocumentExportAction),
     Navigate(BoardDestination),
     LoadFinished(u32),
     OpenNote(u32),
@@ -281,9 +283,12 @@ impl BoardView {
             &due_date_picker,
             window,
             |this: &mut Self, _, event: &DatePickerEvent, _, cx| {
-                if let DatePickerEvent::Change(Date::Single(date)) = event {
+                if let DatePickerEvent::Change(value) = event
+                    && let Date::Single(date) = value.date()
+                {
                     this.update_selected_entry_due_on(
-                        date.map(|date| date.format("%Y-%m-%d").to_string()),
+                        date.and_then(CalendarDate::from_picker_date)
+                            .map(|date| date.to_string()),
                         cx,
                     );
                 }
@@ -419,7 +424,8 @@ impl BoardView {
             &property_date_picker,
             window,
             |this: &mut Self, _, event: &DatePickerEvent, _, cx| {
-                if let DatePickerEvent::Change(Date::Single(date)) = event
+                if let DatePickerEvent::Change(value) = event
+                    && let Date::Single(date) = value.date()
                     && let (Some(entry_id), Some(property_id)) = (
                         this.entry_editing.dialog.entry_id,
                         this.properties.editing_property_id,
@@ -428,10 +434,8 @@ impl BoardView {
                     this.set_entry_property_value(
                         i64::from(entry_id),
                         property_id,
-                        date.map(|date| {
-                            storage::board::properties::PropertyValue::Date(
-                                date.format("%Y-%m-%d").to_string(),
-                            )
+                        date.and_then(CalendarDate::from_picker_date).map(|date| {
+                            storage::board::properties::PropertyValue::Date(date.to_string())
                         }),
                         cx,
                     );

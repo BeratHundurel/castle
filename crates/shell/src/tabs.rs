@@ -1167,7 +1167,7 @@ mod restore_tests {
 
         let settings_dir = tempfile::tempdir().expect("settings directory");
         let mut shell = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(settings_dir.path()));
@@ -1180,12 +1180,11 @@ mod restore_tests {
                 cx,
             );
             cx.set_global(AppRuntime::new(db, PathBuf::new()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = AppShell::view(window, test_shell_integration(), cx);
-                shell = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("shell window")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = AppShell::view(window, test_shell_integration(), cx);
+            shell = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let shell = shell.expect("shell");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
@@ -1266,7 +1265,7 @@ mod restore_tests {
         });
         let settings_dir = tempfile::tempdir().expect("settings directory");
         let mut shell = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(settings_dir.path()));
@@ -1296,12 +1295,11 @@ mod restore_tests {
                 cx,
             );
             cx.set_global(AppRuntime::new(db, PathBuf::new()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = AppShell::view(window, test_shell_integration(), cx);
-                shell = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("shell window")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = AppShell::view(window, test_shell_integration(), cx);
+            shell = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let shell = shell.expect("shell");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);

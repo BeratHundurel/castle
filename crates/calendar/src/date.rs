@@ -1,6 +1,7 @@
 use std::{fmt, str::FromStr};
 
 use chrono::{Datelike, NaiveDate, Weekday as ChronoWeekday};
+use jiff::civil;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -79,6 +80,26 @@ impl CalendarDate {
         is_leap_year(self.year())
     }
 
+    /// The GPUI Kit date picker's value for this date, when it is in the
+    /// picker's supported year range.
+    pub fn to_picker_date(self) -> Option<civil::Date> {
+        civil::Date::new(
+            i16::try_from(self.year()).ok()?,
+            i8::try_from(self.month()).ok()?,
+            i8::try_from(self.day()).ok()?,
+        )
+        .ok()
+    }
+
+    pub fn from_picker_date(date: civil::Date) -> Option<Self> {
+        Self::from_ymd(
+            date.year().into(),
+            u32::try_from(date.month()).ok()?,
+            u32::try_from(date.day()).ok()?,
+        )
+        .ok()
+    }
+
     pub(crate) fn as_naive(self) -> NaiveDate {
         self.0
     }
@@ -139,4 +160,25 @@ impl<'de> Deserialize<'de> for CalendarDate {
 
 pub(crate) fn is_leap_year(year: i32) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_dates_round_trip_through_the_kit_representation() {
+        let date = CalendarDate::from_ymd(2024, 2, 29).expect("leap day should be valid");
+        let picker_date = date.to_picker_date().expect("picker should support 2024");
+
+        assert_eq!(picker_date, civil::date(2024, 2, 29));
+        assert_eq!(CalendarDate::from_picker_date(picker_date), Some(date));
+    }
+
+    #[test]
+    fn dates_outside_the_picker_range_have_no_picker_value() {
+        let date = CalendarDate::from_ymd(10_000, 1, 1).expect("chrono supports year 10000");
+
+        assert_eq!(date.to_picker_date(), None);
+    }
 }

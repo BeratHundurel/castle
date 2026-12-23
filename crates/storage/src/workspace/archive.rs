@@ -3962,6 +3962,21 @@ mod tests {
         let search_results =
             crate::workspace::search::search_workspace(&target_db, "Ship export", 16).await?;
         assert!(
+            !search_results
+                .iter()
+                .any(|result| result.title == "Ship export")
+        );
+        target_db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "UPDATE entry SET archived = 0 WHERE id = ?",
+                [sea_orm::Value::from(entries[0].id)],
+            ))
+            .await?;
+        assert!(crate::workspace::search::ensure_search_index(&target_db).await?);
+        let search_results =
+            crate::workspace::search::search_workspace(&target_db, "Ship export", 16).await?;
+        assert!(
             search_results
                 .iter()
                 .any(|result| result.title == "Ship export")

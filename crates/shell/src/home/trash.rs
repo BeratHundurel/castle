@@ -428,7 +428,7 @@ impl AppShell {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui_kit::{TestAppContext, VisualTestContext};
     use migration::{Migrator, MigratorTrait};
     use sea_orm::Database;
     use settings::AppSettings;
@@ -450,17 +450,16 @@ mod tests {
             .expect("search test database should initialize");
         let settings_dir = tempfile::tempdir().expect("settings directory should be created");
         let mut shell = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(settings_dir.path()));
             cx.set_global(AppRuntime::new(db, std::path::PathBuf::new()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = AppShell::view(window, crate::test_shell_integration(), cx);
-                shell = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("trash test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = AppShell::view(window, crate::test_shell_integration(), cx);
+            shell = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let shell = shell.expect("shell should exist");
         let mut cx = VisualTestContext::from_window(window.into(), cx);

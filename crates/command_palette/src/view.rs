@@ -42,7 +42,7 @@ impl CommandPaletteView {
             .pt_12()
             .bg(theme.transparent)
             .key_context("CommandPalette")
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -93,6 +93,7 @@ impl CommandPaletteView {
                                             this.search_loading = false;
                                             this.search_error = None;
                                             this.selected_index = 0;
+                                            this.clear_search_preview(cx);
                                             this.scroll_handle.scroll_to_item(0);
                                             this.suppress_input_event = true;
                                             this.input.update(cx, |input, cx| {

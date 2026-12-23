@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{ListWorkflowRole, WorkflowAction};
 use gpui_kit::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, ScrollDelta, ScrollWheelEvent,
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, ScrollDelta, ScrollEvent,
     Styled, TestAppContext, VisualTestContext, Window, div, point, px, size,
 };
 
@@ -123,30 +123,29 @@ impl WorkflowService for TestWorkflowService {
 #[gpui_kit::test]
 fn manual_run_page_uses_wide_history_column_and_stacks_narrowly(cx: &mut TestAppContext) {
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
-            model.update(cx, |model, cx| {
-                model.state.runs.push(WorkflowRunHistoryEntry {
-                    id: 1,
-                    workflow_id: 2,
-                    workflow_name: "Complete on Done".into(),
-                    entry_id: Some(3),
-                    entry_title: Some("Publish release".into()),
-                    trigger_kind: "manual".into(),
-                    status: WorkflowRunStatus::Failed,
-                    actions: vec![WorkflowAction::MarkComplete],
-                    error: Some("The item could not be updated".into()),
-                    started_at: 1_758_000_000,
-                    finished_at: Some(1_758_000_001),
-                });
-                cx.notify();
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
+        model.update(cx, |model, cx| {
+            model.state.runs.push(WorkflowRunHistoryEntry {
+                id: 1,
+                workflow_id: 2,
+                workflow_name: "Complete on Done".into(),
+                entry_id: Some(3),
+                entry_title: Some("Publish release".into()),
+                trigger_kind: "manual".into(),
+                status: WorkflowRunStatus::Failed,
+                actions: vec![WorkflowAction::MarkComplete],
+                error: Some("The item could not be updated".into()),
+                started_at: 1_758_000_000,
+                finished_at: Some(1_758_000_001),
             });
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Run, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+            cx.notify();
+        });
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Run, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(1400.), px(800.)));
@@ -185,16 +184,15 @@ fn manual_run_page_uses_wide_history_column_and_stacks_narrowly(cx: &mut TestApp
 #[gpui_kit::test]
 fn retained_workflow_routes_do_not_share_responsive_measurement(cx: &mut TestAppContext) {
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
-            let editor = cx.new(|cx| WorkflowPage::new(model.clone(), WorkflowRoute::Editor, cx));
-            let overview = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Overview, cx));
-            let pages = cx.new(|_| RetainedWorkflowPages { editor, overview });
-            cx.new(|cx| gpui_kit::component::Root::new(pages, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
+        let editor = cx.new(|cx| WorkflowPage::new(model.clone(), WorkflowRoute::Editor, cx));
+        let overview = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Overview, cx));
+        let pages = cx.new(|_| RetainedWorkflowPages { editor, overview });
+        gpui_kit::component::Root::new(pages, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(1800.), px(700.)));
@@ -215,15 +213,14 @@ fn retained_workflow_routes_do_not_share_responsive_measurement(cx: &mut TestApp
 fn workflow_refresh_keeps_overview_content_stable(cx: &mut TestAppContext) {
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
     let mut workspace = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
-            workspace = Some(model.clone());
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Overview, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
+        workspace = Some(model.clone());
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Overview, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let model = workspace.expect("workspace");
     let mut cx = VisualTestContext::from_window(window.into(), cx);
@@ -254,18 +251,17 @@ fn workflow_refresh_keeps_overview_content_stable(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn workflow_editor_errors_do_not_leak_into_other_routes(cx: &mut TestAppContext) {
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
-            model.update(cx, |model, cx| {
-                model.draft.error = Some("Add a trigger before saving".into());
-                cx.notify();
-            });
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Overview, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
+        model.update(cx, |model, cx| {
+            model.draft.error = Some("Add a trigger before saving".into());
+            cx.notify();
+        });
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Overview, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(1200.), px(700.)));
@@ -302,18 +298,17 @@ fn workflow_overview_scrollbar_stays_aligned_with_its_viewport_at_bottom(cx: &mu
         runs: Vec::new(),
     };
     let service = TestWorkflowService::in_memory(snapshot.clone());
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
-            model.update(cx, |model, cx| {
-                model.state.workflows = snapshot.workflows;
-                cx.notify();
-            });
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Overview, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
+        model.update(cx, |model, cx| {
+            model.state.workflows = snapshot.workflows;
+            cx.notify();
+        });
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Overview, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(760.), px(420.)));
@@ -325,7 +320,7 @@ fn workflow_overview_scrollbar_stays_aligned_with_its_viewport_at_bottom(cx: &mu
         .debug_bounds("workflow-overview-scroll")
         .expect("overview viewport");
     let before = cx.debug_bounds("scrollbar-overlay").expect("scrollbar");
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
         ..Default::default()
@@ -347,25 +342,24 @@ fn workflow_overview_scrollbar_stays_aligned_with_its_viewport_at_bottom(cx: &mu
 #[gpui_kit::test]
 fn workflow_canvas_scrollbar_stays_aligned_with_its_viewport_at_bottom(cx: &mut TestAppContext) {
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
-            model.update(cx, |model, cx| {
-                model.apply_workflow_definition(
-                    role_action_definition(
-                        ListWorkflowRole::Done,
-                        WorkflowAction::MarkComplete,
-                        "Complete on Done",
-                    ),
-                    window,
-                    cx,
-                );
-            });
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
+        model.update(cx, |model, cx| {
+            model.apply_workflow_definition(
+                role_action_definition(
+                    ListWorkflowRole::Done,
+                    WorkflowAction::MarkComplete,
+                    "Complete on Done",
+                ),
+                window,
+                cx,
+            );
+        });
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(800.), px(400.)));
@@ -379,7 +373,7 @@ fn workflow_canvas_scrollbar_stays_aligned_with_its_viewport_at_bottom(cx: &mut 
         .debug_bounds("workflow-canvas-scroll")
         .expect("canvas viewport");
     let before = cx.debug_bounds("scrollbar-overlay").expect("scrollbar");
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
         ..Default::default()
@@ -401,25 +395,24 @@ fn workflow_canvas_scrollbar_stays_aligned_with_its_viewport_at_bottom(cx: &mut 
 #[gpui_kit::test]
 fn workflow_edge_labels_do_not_overlap_connected_cards(cx: &mut TestAppContext) {
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
-            model.update(cx, |model, cx| {
-                model.apply_workflow_definition(
-                    role_action_definition(
-                        ListWorkflowRole::Done,
-                        WorkflowAction::MarkComplete,
-                        "Complete on Done",
-                    ),
-                    window,
-                    cx,
-                );
-            });
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
+        model.update(cx, |model, cx| {
+            model.apply_workflow_definition(
+                role_action_definition(
+                    ListWorkflowRole::Done,
+                    WorkflowAction::MarkComplete,
+                    "Complete on Done",
+                ),
+                window,
+                cx,
+            );
+        });
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(1200.), px(768.)));
@@ -454,26 +447,25 @@ fn workflow_edge_labels_do_not_overlap_connected_cards(cx: &mut TestAppContext) 
 fn workflow_editor_breadcrumb_and_properties_follow_the_draft(cx: &mut TestAppContext) {
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
     let mut workspace = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
-            model.update(cx, |model, cx| {
-                model.apply_workflow_definition(
-                    role_action_definition(
-                        ListWorkflowRole::Done,
-                        WorkflowAction::MarkComplete,
-                        "Complete on Done",
-                    ),
-                    window,
-                    cx,
-                );
-            });
-            workspace = Some(model.clone());
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
+        model.update(cx, |model, cx| {
+            model.apply_workflow_definition(
+                role_action_definition(
+                    ListWorkflowRole::Done,
+                    WorkflowAction::MarkComplete,
+                    "Complete on Done",
+                ),
+                window,
+                cx,
+            );
+        });
+        workspace = Some(model.clone());
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let model = workspace.expect("workspace");
     let mut cx = VisualTestContext::from_window(window.into(), cx);
@@ -562,15 +554,14 @@ fn workflow_editor_breadcrumb_and_properties_follow_the_draft(cx: &mut TestAppCo
 fn narrow_workflow_editor_opens_workflow_details(cx: &mut TestAppContext) {
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
     let mut workspace = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
-            workspace = Some(model.clone());
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
+        workspace = Some(model.clone());
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let model = workspace.expect("workspace");
     let mut cx = VisualTestContext::from_window(window.into(), cx);
@@ -618,14 +609,13 @@ fn narrow_workflow_editor_opens_workflow_details(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn workflow_details_route_keeps_name_and_editor_breadcrumb(cx: &mut TestAppContext) {
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Step, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Step, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(800.), px(600.)));
@@ -643,25 +633,24 @@ fn workflow_details_route_keeps_name_and_editor_breadcrumb(cx: &mut TestAppConte
 #[gpui_kit::test]
 fn workflow_mermaid_preview_renders_a_diagram(cx: &mut TestAppContext) {
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
-            model.update(cx, |model, cx| {
-                model.apply_workflow_definition(
-                    role_action_definition(
-                        ListWorkflowRole::Done,
-                        WorkflowAction::MarkComplete,
-                        "Complete on Done",
-                    ),
-                    window,
-                    cx,
-                );
-            });
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Mermaid, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service, window, cx));
+        model.update(cx, |model, cx| {
+            model.apply_workflow_definition(
+                role_action_definition(
+                    ListWorkflowRole::Done,
+                    WorkflowAction::MarkComplete,
+                    "Complete on Done",
+                ),
+                window,
+                cx,
+            );
+        });
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Mermaid, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(1000.), px(700.)));
@@ -687,31 +676,30 @@ fn workflow_canvas_selection_and_drafts(cx: &mut TestAppContext) {
     let _guard = runtime.enter();
     let service = TestWorkflowService::failing();
     let mut workspace = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service.clone(), window, cx));
-            model.update(cx, |model, cx| {
-                model.lists.push(WorkflowListRecord {
-                    id: 1,
-                    title: "Done".into(),
-                    entries: Vec::new(),
-                });
-                model.apply_workflow_definition(
-                    role_action_definition(
-                        ListWorkflowRole::Done,
-                        WorkflowAction::MarkComplete,
-                        "Complete on Done",
-                    ),
-                    window,
-                    cx,
-                )
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service.clone(), window, cx));
+        model.update(cx, |model, cx| {
+            model.lists.push(WorkflowListRecord {
+                id: 1,
+                title: "Done".into(),
+                entries: Vec::new(),
             });
-            workspace = Some(model.clone());
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+            model.apply_workflow_definition(
+                role_action_definition(
+                    ListWorkflowRole::Done,
+                    WorkflowAction::MarkComplete,
+                    "Complete on Done",
+                ),
+                window,
+                cx,
+            )
+        });
+        workspace = Some(model.clone());
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let model = workspace.expect("workspace");
     let mut cx = VisualTestContext::from_window(window.into(), cx);
@@ -790,7 +778,7 @@ fn workflow_canvas_selection_and_drafts(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let before = cx.debug_bounds("workflow-node-condition").expect("node");
     let viewport = cx.debug_bounds("workflow-canvas-scroll").expect("canvas");
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
         ..Default::default()
@@ -836,14 +824,13 @@ fn workflow_canvas_selection_and_drafts(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn empty_workflow_editor_guides_the_first_step(cx: &mut TestAppContext) {
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service.clone(), window, cx));
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service.clone(), window, cx));
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Editor, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(1200.), px(768.)));
@@ -883,15 +870,14 @@ fn save_completion_keeps_newer_edits_and_inactive_drafts(cx: &mut TestAppContext
     let service = TestWorkflowService::in_memory(WorkflowSnapshot::default());
     let service_state = service.clone();
     let mut workspace = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| WorkflowWorkspace::new(7, service.clone(), window, cx));
-            workspace = Some(model.clone());
-            let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Overview, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| WorkflowWorkspace::new(7, service.clone(), window, cx));
+        workspace = Some(model.clone());
+        let page = cx.new(|cx| WorkflowPage::new(model, WorkflowRoute::Overview, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let model = workspace.expect("workspace");
     let mut cx = VisualTestContext::from_window(window.into(), cx);

@@ -622,7 +622,7 @@ mod tests {
     };
     use gpui_kit::component::{ActiveTheme as _, v_flex};
     use gpui_kit::{
-        App, AppContext as _, Context, InteractiveElement as _, ParentElement as _, Render,
+        App, Context, InteractiveElement as _, ParentElement as _, Render,
         StatefulInteractiveElement as _, Styled as _, TestAppContext, VisualTestContext, Window,
         px,
     };
@@ -668,15 +668,12 @@ mod tests {
     #[gpui_kit::test]
     fn linked_rows_keep_their_scannable_height_inside_the_scroll_viewport(cx: &mut TestAppContext) {
         let scroll_handle = gpui_kit::ScrollHandle::new();
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|_| LinkedNoteListTestView {
-                    scroll_handle: scroll_handle.clone(),
-                })
-            })
-            .expect("linked-note list test window should open")
+        });
+        let window = cx.add_window(|_, _| LinkedNoteListTestView {
+            scroll_handle: scroll_handle.clone(),
         });
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.update(|window, cx| {

@@ -29,18 +29,18 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-gpui-kit = "0.6.6"
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
 pulldown-cmark = "0.12.2"
 printpdf = "0.12.8"
 url = "2.5.8"
-reqwest_client = { package = "gpui-pre-reqwest-client", version = "0.3.1" }
 sea-orm = { version = "2.0.2", features = [ "sqlx-sqlite", "runtime-tokio", "macros" ] }
 tokio = { version = "1.53.1", features = ["fs", "macros", "rt-multi-thread"] }
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = "0.4"
-tree-sitter = "0.26"
+jiff = "1.1"
+tree-sitter = "0.27"
 tree-sitter-json = "0.24.8"
 rmcp = { version = "3.1.4", features = ["server", "transport-io"] }
 schemars = "1.2"
@@ -58,8 +58,8 @@ debug = "limited"
 split-debuginfo = "unpacked"
 
 [profile.dev.package]
-gpui-pre = { opt-level = 3 }
-gpui-pre-platform = { opt-level = 3 }
+gpui-fast = { opt-level = 3 }
+gpui-fast-platform = { opt-level = 3 }
 
 [profile.release]
 opt-level = 3

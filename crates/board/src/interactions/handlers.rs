@@ -1,4 +1,4 @@
-use chrono::NaiveDate;
+use calendar::CalendarDate;
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, WindowExt, button::ButtonVariant, calendar::Date,
     dialog::DialogButtonProps,
@@ -343,7 +343,8 @@ impl BoardView {
         self.entry_editing.due_date_picker.update(cx, |picker, cx| {
             let due_on = due_on
                 .as_deref()
-                .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok());
+                .and_then(|value| CalendarDate::parse(value).ok())
+                .and_then(CalendarDate::to_picker_date);
             picker.set_date(Date::Single(due_on), window, cx);
         });
     }

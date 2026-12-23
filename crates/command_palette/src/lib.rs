@@ -13,12 +13,14 @@ pub use action::{
 
 use std::{cell::Cell, collections::HashMap};
 
+use gpui_kit::base::{RenderedText, TextViewState};
 use gpui_kit::component::{
-    IconName,
+    IconName, Theme,
     input::{InputEvent, InputState},
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, ScrollHandle, SharedString, Task, Window,
+    App, AppContext as _, Context, Entity, EventEmitter, ScrollHandle, SharedString, Subscription,
+    Task, Window,
 };
 use storage::workspace::{WorkspaceRows, search::SearchResult};
 
@@ -70,6 +72,7 @@ enum PaletteCommandKind {
     CloseAllTabs,
     OpenSettings,
     OpenSettingsFile,
+    SetupMcp,
     OpenCheatsheet,
     SwitchTheme,
     SearchWorkspace,
@@ -106,6 +109,7 @@ pub enum CommandPaletteEvent {
     CloseAllTabs,
     OpenSettings,
     OpenSettingsFile,
+    SetupMcp,
     OpenCheatsheet,
     CreateCardFromSelection,
     InsertBoardView,
@@ -121,6 +125,11 @@ pub struct CommandPaletteView {
     scroll_handle: ScrollHandle,
     search_preview_scroll_handle: ScrollHandle,
     search_preview_scroll_pending: Cell<bool>,
+    search_preview_text: Option<Entity<TextViewState>>,
+    search_preview_text_observer: Option<Subscription>,
+    _search_preview_theme_observer: Subscription,
+    search_preview_cache: search::SearchPreviewCache,
+    search_preview_applied_highlights: Option<(RenderedText, String, gpui_kit::Hsla)>,
     suppress_input_event: bool,
     workspace_commands: Vec<SearchablePaletteCommand>,
     project_names: HashMap<u32, SharedString>,
@@ -130,6 +139,7 @@ pub struct CommandPaletteView {
     search_error: Option<SharedString>,
     search_generation: i64,
     search_debounce_task: Option<Task<()>>,
+    search_index_build_task: Option<Task<()>>,
 }
 
 impl CommandPaletteView {
@@ -139,6 +149,14 @@ impl CommandPaletteView {
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Type a command"));
+        let search_preview_theme_observer = cx.observe_global::<Theme>(|this, cx| {
+            if this.open
+                && this.mode == CommandPaletteMode::Search
+                && let Some(state) = this.search_preview_text.clone()
+            {
+                this.refresh_search_preview_highlights(state, cx);
+            }
+        });
         cx.subscribe_in(
             &input,
             window,
@@ -172,6 +190,11 @@ impl CommandPaletteView {
             scroll_handle: ScrollHandle::new(),
             search_preview_scroll_handle: ScrollHandle::new(),
             search_preview_scroll_pending: Cell::new(true),
+            search_preview_text: None,
+            search_preview_text_observer: None,
+            _search_preview_theme_observer: search_preview_theme_observer,
+            search_preview_cache: search::SearchPreviewCache::default(),
+            search_preview_applied_highlights: None,
             suppress_input_event: false,
             workspace_commands: Vec::new(),
             project_names: HashMap::new(),
@@ -181,6 +204,7 @@ impl CommandPaletteView {
             search_error: None,
             search_generation: 0,
             search_debounce_task: None,
+            search_index_build_task: None,
         }
     }
 

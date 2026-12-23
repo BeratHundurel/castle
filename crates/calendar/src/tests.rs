@@ -8,7 +8,7 @@ use super::{
 };
 use chrono::NaiveDate;
 use gpui_kit::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, ScrollDelta, ScrollWheelEvent,
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, ScrollDelta, ScrollEvent,
     Styled, TestAppContext, VisualTestContext, Window, div, point, px, size,
 };
 
@@ -277,16 +277,15 @@ fn retained_routes_do_not_share_responsive_measurement(cx: &mut TestAppContext) 
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let _guard = runtime.enter();
     let service = TestCalendarService::failing();
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service, window, cx));
-            let month = cx.new(|cx| CalendarPage::new(model.clone(), CalendarRoute::Month, cx));
-            let recurring = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Recurring, cx));
-            let pages = cx.new(|_| RetainedCalendarPages { month, recurring });
-            cx.new(|cx| gpui_kit::component::Root::new(pages, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service, window, cx));
+        let month = cx.new(|cx| CalendarPage::new(model.clone(), CalendarRoute::Month, cx));
+        let recurring = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Recurring, cx));
+        let pages = cx.new(|_| RetainedCalendarPages { month, recurring });
+        gpui_kit::component::Root::new(pages, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(1800.), px(700.)));
@@ -309,20 +308,19 @@ fn calendar_click_scroll_and_drafts(cx: &mut TestAppContext) {
     let _guard = runtime.enter();
     let service = TestCalendarService::failing();
     let mut workspace = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
-            model.update(cx, |model, cx| {
-                model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
-                model.state.entries = vec![entry(42), entry(43)];
-                cx.notify();
-            });
-            workspace = Some(model.clone());
-            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
+        model.update(cx, |model, cx| {
+            model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
+            model.state.entries = vec![entry(42), entry(43)];
+            cx.notify();
+        });
+        workspace = Some(model.clone());
+        let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let model = workspace.expect("workspace");
     let mut cx = VisualTestContext::from_window(window.into(), cx);
@@ -369,7 +367,7 @@ fn calendar_click_scroll_and_drafts(cx: &mut TestAppContext) {
     let viewport = cx
         .debug_bounds("calendar-sidebar-scroll-owner")
         .expect("viewport");
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
         ..Default::default()
@@ -440,20 +438,19 @@ fn calendar_click_scroll_and_drafts(cx: &mut TestAppContext) {
 fn calendar_loading_does_not_shift_month_content(cx: &mut TestAppContext) {
     let service = TestCalendarService::failing();
     let mut workspace = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
-            model.update(cx, |model, cx| {
-                model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
-                model.state.entries = vec![entry(42)];
-                cx.notify();
-            });
-            workspace = Some(model.clone());
-            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
+        model.update(cx, |model, cx| {
+            model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
+            model.state.entries = vec![entry(42)];
+            cx.notify();
+        });
+        workspace = Some(model.clone());
+        let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let model = workspace.expect("workspace");
     let mut cx = VisualTestContext::from_window(window.into(), cx);
@@ -495,25 +492,23 @@ fn calendar_month_truncates_event_and_reminder_titles(cx: &mut TestAppContext) {
     long_entry.due_on = "2026-09-13".into();
     long_entry.title =
         "A very long calendar event title that should not wrap into the following week".into();
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service, window, cx));
-            model.update(cx, |model, cx| {
-                model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
-                model.state.entries = vec![short_entry, long_entry];
-                model.state.reminders = vec![super::CalendarReminderRecord {
-                    id: 44,
-                    title: "A very long calendar reminder title that should remain in its box"
-                        .into(),
-                    date: "2026-09-14".into(),
-                }];
-                cx.notify();
-            });
-            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service, window, cx));
+        model.update(cx, |model, cx| {
+            model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
+            model.state.entries = vec![short_entry, long_entry];
+            model.state.reminders = vec![super::CalendarReminderRecord {
+                id: 44,
+                title: "A very long calendar reminder title that should remain in its box".into(),
+                date: "2026-09-14".into(),
+            }];
+            cx.notify();
+        });
+        let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(1200.), px(600.)));
@@ -544,19 +539,18 @@ fn calendar_month_truncates_event_and_reminder_titles(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn calendar_month_owns_only_vertical_scroll_gestures(cx: &mut TestAppContext) {
     let service = TestCalendarService::failing();
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
-            model.update(cx, |model, cx| {
-                model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
-                model.state.entries = vec![entry(42)];
-                cx.notify();
-            });
-            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
+        model.update(cx, |model, cx| {
+            model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
+            model.state.entries = vec![entry(42)];
+            cx.notify();
+        });
+        let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(1200.), px(420.)));
@@ -570,7 +564,7 @@ fn calendar_month_owns_only_vertical_scroll_gestures(cx: &mut TestAppContext) {
     let before = cx
         .debug_bounds("calendar-entry-42-2026-09-12")
         .expect("calendar entry");
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(-120.), px(0.))),
         ..Default::default()
@@ -587,7 +581,7 @@ fn calendar_month_owns_only_vertical_scroll_gestures(cx: &mut TestAppContext) {
         "horizontal trackpad movement must not scroll the month vertically"
     );
 
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
         ..Default::default()
@@ -607,19 +601,18 @@ fn calendar_month_owns_only_vertical_scroll_gestures(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn calendar_scrollbar_stays_aligned_with_its_viewport_at_bottom(cx: &mut TestAppContext) {
     let service = TestCalendarService::failing();
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
-            model.update(cx, |model, cx| {
-                model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
-                model.state.entries = vec![entry(42)];
-                cx.notify();
-            });
-            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
+        model.update(cx, |model, cx| {
+            model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
+            model.state.entries = vec![entry(42)];
+            cx.notify();
+        });
+        let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(800.), px(420.)));
@@ -631,7 +624,7 @@ fn calendar_scrollbar_stays_aligned_with_its_viewport_at_bottom(cx: &mut TestApp
         .debug_bounds("calendar-month-scroll-owner")
         .expect("month viewport");
     let before = cx.debug_bounds("scrollbar-overlay").expect("scrollbar");
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
         ..Default::default()
@@ -656,18 +649,17 @@ fn calendar_scrollbar_stays_aligned_with_its_viewport_at_bottom(cx: &mut TestApp
 #[gpui_kit::test]
 fn calendar_header_uses_one_typographic_scale(cx: &mut TestAppContext) {
     let service = TestCalendarService::in_memory(CalendarSnapshot::default());
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service, window, cx));
-            model.update(cx, |model, cx| {
-                model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
-                cx.notify();
-            });
-            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service, window, cx));
+        model.update(cx, |model, cx| {
+            model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
+            cx.notify();
+        });
+        let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(1400.), px(768.)));
@@ -701,19 +693,18 @@ fn empty_calendar_month_keeps_the_grid_primary_and_guidance_in_the_sidebar(
 ) {
     let service = TestCalendarService::in_memory(CalendarSnapshot::default());
     let mut workspace = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
-            model.update(cx, |model, cx| {
-                model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
-                cx.notify();
-            });
-            workspace = Some(model.clone());
-            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
+        model.update(cx, |model, cx| {
+            model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
+            cx.notify();
+        });
+        workspace = Some(model.clone());
+        let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let workspace = workspace.expect("workspace");
@@ -760,15 +751,14 @@ fn calendar_refresh_only_reports_actual_board_changes(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let service = TestCalendarService::in_memory(CalendarSnapshot::default());
     let mut workspace = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
-            workspace = Some(model.clone());
-            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
+        workspace = Some(model.clone());
+        let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let workspace = workspace.expect("workspace");
     let committed = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -809,27 +799,26 @@ fn calendar_refresh_only_reports_actual_board_changes(cx: &mut TestAppContext) {
 fn recurrence_validation_stays_inside_the_form(cx: &mut TestAppContext) {
     let service = TestCalendarService::in_memory(CalendarSnapshot::default());
     let mut workspace = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
-            model.update(cx, |model, cx| {
-                model.lists = vec![CalendarListRecord {
-                    id: 7,
-                    title: "Planning".into(),
-                    entries: vec![CalendarListEntry {
-                        id: 42,
-                        title: "Calendar item".into(),
-                        due_on: Some("2026-09-12".into()),
-                    }],
-                }];
-                model.open_recurrence_form(window, cx);
-            });
-            workspace = Some(model.clone());
-            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Recurring, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
+        model.update(cx, |model, cx| {
+            model.lists = vec![CalendarListRecord {
+                id: 7,
+                title: "Planning".into(),
+                entries: vec![CalendarListEntry {
+                    id: 42,
+                    title: "Calendar item".into(),
+                    due_on: Some("2026-09-12".into()),
+                }],
+            }];
+            model.open_recurrence_form(window, cx);
+        });
+        workspace = Some(model.clone());
+        let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Recurring, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let workspace = workspace.expect("workspace");
     let mut cx = VisualTestContext::from_window(window.into(), cx);
@@ -866,18 +855,17 @@ fn recurring_view_form_scrolls_at_small_height(cx: &mut TestAppContext) {
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let _guard = runtime.enter();
     let service = TestCalendarService::in_memory(CalendarSnapshot::default());
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
-            model.update(cx, |model, cx| {
-                model.state.recurrence_form_open = true;
-                cx.notify();
-            });
-            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Recurring, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
+        model.update(cx, |model, cx| {
+            model.state.recurrence_form_open = true;
+            cx.notify();
+        });
+        let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Recurring, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(size(px(800.), px(360.)));
@@ -897,7 +885,7 @@ fn recurring_view_form_scrolls_at_small_height(cx: &mut TestAppContext) {
         form_column.bottom() < task_list.top(),
         "compact recurring-task views should stack the form before the schedule list"
     );
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: point(px(250.), px(220.)),
         delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
         ..Default::default()
@@ -963,19 +951,18 @@ fn calendar_save_and_recurrence_complete_after_selection_changes(cx: &mut TestAp
     });
     let service_state = service.clone();
     let mut workspace = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.open_window(Default::default(), |window, cx| {
-            let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
-            model.update(cx, |model, cx| {
-                model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
-                model.refresh(window, cx);
-            });
-            workspace = Some(model.clone());
-            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
-            cx.new(|cx| gpui_kit::component::Root::new(page, window, cx))
-        })
-        .expect("window")
+    });
+    let window = cx.add_window(|window, cx| {
+        let model = cx.new(|cx| CalendarWorkspace::new(Some(7), service.clone(), window, cx));
+        model.update(cx, |model, cx| {
+            model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
+            model.refresh(window, cx);
+        });
+        workspace = Some(model.clone());
+        let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
+        gpui_kit::component::Root::new(page, window, cx)
     });
     let model = workspace.expect("model");
     let mut cx = VisualTestContext::from_window(window.into(), cx);

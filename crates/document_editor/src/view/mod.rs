@@ -1,3 +1,4 @@
+mod export;
 mod inspector;
 mod outline;
 mod preview;
@@ -247,7 +248,6 @@ impl Render for DocumentEditorView {
             .on_action(cx.listener(Self::on_action_move_line_up))
             .on_action(cx.listener(Self::on_action_move_line_down))
             .on_action(cx.listener(Self::on_action_toggle_task))
-            .capture_key_down(cx.listener(Self::on_smart_edit_key_down))
             .on_action(cx.listener(Self::on_action_vim_key))
             .capture_key_down(cx.listener(Self::on_vim_key_down))
             .capture_action(cx.listener(Self::on_action_vim_insert_escape))
@@ -279,6 +279,8 @@ impl Render for DocumentEditorView {
                                         this.outline_width,
                                     );
                                     let first_measurement = this.view_bounds.is_none();
+                                    this.analysis.source_bounds = None;
+                                    this.analysis.source_bounds_mode = None;
                                     this.view_width = bounds.size.width;
                                     this.view_bounds = Some(bounds);
                                     if first_measurement || previous_layout != next_layout {
@@ -313,6 +315,18 @@ impl Render for DocumentEditorView {
                     ),
             )
             .children(status_line_visible.then(|| self.render_status_bar(cx)))
+            .children((!status_line_visible && !self.zen.enabled).then(|| {
+                h_flex()
+                    .id("document-view-controls")
+                    .w_full()
+                    .items_center()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .justify_end()
+                    .child(self.render_mode_export_controls(cx))
+            }))
             .children(self.zen.enabled.then(|| self.render_zen_toolbar(cx)))
             .children(
                 (!status_line_visible && self.vim_is_enabled() && self.mode.shows_source()).then(
@@ -410,6 +424,7 @@ impl DocumentEditorView {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().background.opacity(0.92))
+            .children((!self.zen.show_status_bar).then(|| self.render_export_menu(cx)))
             .child(
                 Button::new("toggle-zen-status-bar")
                     .icon(IconName::PanelBottom)

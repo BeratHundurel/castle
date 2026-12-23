@@ -256,17 +256,16 @@ mod tests {
             .expect("test should reserve the SQLite connection");
         let app_db = runtime::AppRuntime::new(db.clone(), PathBuf::new());
         let mut shell = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(settings::AppSettings::load(settings_dir.path()));
             cx.set_global(app_db);
-            cx.open_window(Default::default(), |window, cx| {
-                let view = AppShell::view(window, test_shell_integration(), cx);
-                shell = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("restore test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = AppShell::view(window, test_shell_integration(), cx);
+            shell = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let shell = shell.expect("app shell should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
@@ -385,16 +384,17 @@ mod tests {
             )
         });
 
-        for _ in 0..10_000 {
+        let load_deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
             cx.run_until_parked();
             let note_loaded = note_view
                 .read_with(&cx, |note, cx| note.loaded_content(cx))
                 .is_some();
             let board_loaded = board_view.read_with(&cx, |board, _| board.loaded_card_count() == 1);
-            if note_loaded && board_loaded {
+            if note_loaded && board_loaded || std::time::Instant::now() >= load_deadline {
                 break;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
         }
 
         assert_eq!(
@@ -590,17 +590,16 @@ mod tests {
         let settings_dir = tempfile::tempdir().expect("settings directory should be created");
 
         let mut shell = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(settings::AppSettings::load(settings_dir.path()));
             cx.set_global(app_db);
-            cx.open_window(Default::default(), |window, cx| {
-                let view = AppShell::view(window, test_shell_integration(), cx);
-                shell = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("many-note test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = AppShell::view(window, test_shell_integration(), cx);
+            shell = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let shell = shell.expect("app shell should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
@@ -662,5 +661,9 @@ mod tests {
             note_ids.len(),
             "the final reopen should open every note tab"
         );
+
+        cx.run_until_parked();
+        cx.quit();
+        cx.run_until_parked();
     }
 }

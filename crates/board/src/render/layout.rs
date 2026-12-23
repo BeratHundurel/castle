@@ -117,6 +117,21 @@ impl BoardView {
                 }
             }))
             .child(self.render_view_picker(cx))
+            .child({
+                let view = cx.entity().downgrade();
+                workspace::document_export_menu(
+                    "board-document-export",
+                    workspace::DocumentExportKind::Board,
+                    gpui_kit::component::Size::Small,
+                    move |action, _, cx| {
+                        if let Some(view) = view.upgrade() {
+                            view.update(cx, |_, cx| {
+                                cx.emit(super::super::BoardViewEvent::Export(action));
+                            });
+                        }
+                    },
+                )
+            })
             .child(
                 Button::new("open-board-calendar")
                     .debug_selector(|| "open-board-calendar".into())
@@ -326,149 +341,149 @@ impl BoardView {
                     }),
             )
             .child(
-                v_flex().flex_1().overflow_hidden().child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .overflow_hidden()
-                        .child(
-                            v_flex()
-                                .id("board-filter-options-scroll")
-                                .size_full()
-                                .track_scroll(&self.filter_scroll_handle)
-                                .overflow_y_scroll()
-                                .child(
-                                    v_flex()
-                                        .gap_2()
-                                        .px_4()
-                                        .py_3()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("Due date"),
-                                        )
-                                        .children(
-                                            [
-                                                (DueDateFilter::Overdue, "Overdue"),
-                                                (DueDateFilter::Today, "Today"),
-                                                (DueDateFilter::NextSevenDays, "Next 7 days"),
-                                                (DueDateFilter::NoDueDate, "No due date"),
-                                            ]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(
-                                                |(index, (filter, label))| {
-                                                    let selected =
-                                                        self.filters.due_dates.contains(&filter);
-                                                    let board_view = board_view.clone();
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        // A percentage height resolves to content size under the `max_h`
+                        // panel, so the viewport takes its height from this flex chain.
+                        v_flex()
+                            .id("board-filter-options-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .track_scroll(&self.filter_scroll_handle)
+                            .overflow_y_scroll()
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .px_4()
+                                    .py_3()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Due date"),
+                                    )
+                                    .children(
+                                        [
+                                            (DueDateFilter::Overdue, "Overdue"),
+                                            (DueDateFilter::Today, "Today"),
+                                            (DueDateFilter::NextSevenDays, "Next 7 days"),
+                                            (DueDateFilter::NoDueDate, "No due date"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(
+                                            |(index, (filter, label))| {
+                                                let selected =
+                                                    self.filters.due_dates.contains(&filter);
+                                                let board_view = board_view.clone();
 
-                                                    Checkbox::new(("filter-due-date", index))
-                                                        .checked(selected)
-                                                        .small()
-                                                        .w_full()
+                                                Checkbox::new(("filter-due-date", index))
+                                                    .checked(selected)
+                                                    .small()
+                                                    .w_full()
+                                                    .py_1()
+                                                    .label(label)
+                                                    .on_click(move |selected, _, cx| {
+                                                        board_view.update(cx, |this, cx| {
+                                                            this.set_due_date_filter(
+                                                                filter, *selected, cx,
+                                                            );
+                                                        });
+                                                    })
+                                            },
+                                        ),
+                                    ),
+                            )
+                            .child(self.render_custom_filter_controls(cx))
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .px_4()
+                                    .py_3()
+                                    .border_t_1()
+                                    .border_color(cx.theme().border.opacity(0.72))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Related notes"),
+                                    )
+                                    .child(
+                                        Checkbox::new("filter-related-notes-present")
+                                            .checked(self.filters.related_notes == Some(true))
+                                            .small()
+                                            .w_full()
+                                            .label("Is not empty")
+                                            .on_click({
+                                                let board_view = board_view.clone();
+                                                move |selected, _, cx| {
+                                                    board_view.update(cx, |this, cx| {
+                                                        this.set_related_notes_filter(
+                                                            selected.then_some(true),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        Checkbox::new("filter-related-notes-empty")
+                                            .checked(self.filters.related_notes == Some(false))
+                                            .small()
+                                            .w_full()
+                                            .label("Is empty")
+                                            .on_click({
+                                                let board_view = board_view.clone();
+                                                move |selected, _, cx| {
+                                                    board_view.update(cx, |this, cx| {
+                                                        this.set_related_notes_filter(
+                                                            selected.then_some(false),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .px_4()
+                                    .py_3()
+                                    .border_t_1()
+                                    .border_color(cx.theme().border.opacity(0.72))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Labels"),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .when(labels.is_empty(), |this| {
+                                                this.child(
+                                                    div()
                                                         .py_1()
-                                                        .label(label)
-                                                        .on_click(move |selected, _, cx| {
-                                                            board_view.update(cx, |this, cx| {
-                                                                this.set_due_date_filter(
-                                                                    filter, *selected, cx,
-                                                                );
-                                                            });
-                                                        })
-                                                },
-                                            ),
-                                        ),
-                                )
-                                .child(self.render_custom_filter_controls(cx))
-                                .child(
-                                    v_flex()
-                                        .gap_2()
-                                        .px_4()
-                                        .py_3()
-                                        .border_t_1()
-                                        .border_color(cx.theme().border.opacity(0.72))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("Related notes"),
-                                        )
-                                        .child(
-                                            Checkbox::new("filter-related-notes-present")
-                                                .checked(self.filters.related_notes == Some(true))
-                                                .small()
-                                                .w_full()
-                                                .label("Is not empty")
-                                                .on_click({
-                                                    let board_view = board_view.clone();
-                                                    move |selected, _, cx| {
-                                                        board_view.update(cx, |this, cx| {
-                                                            this.set_related_notes_filter(
-                                                                selected.then_some(true),
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                }),
-                                        )
-                                        .child(
-                                            Checkbox::new("filter-related-notes-empty")
-                                                .checked(self.filters.related_notes == Some(false))
-                                                .small()
-                                                .w_full()
-                                                .label("Is empty")
-                                                .on_click({
-                                                    let board_view = board_view.clone();
-                                                    move |selected, _, cx| {
-                                                        board_view.update(cx, |this, cx| {
-                                                            this.set_related_notes_filter(
-                                                                selected.then_some(false),
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    v_flex()
-                                        .gap_2()
-                                        .px_4()
-                                        .py_3()
-                                        .border_t_1()
-                                        .border_color(cx.theme().border.opacity(0.72))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("Labels"),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .gap_2()
-                                                .when(labels.is_empty(), |this| {
-                                                    this.child(
-                                                        div()
-                                                            .py_1()
-                                                            .text_sm()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child("No labels on this board"),
-                                                    )
-                                                })
-                                                .children(labels.iter().map(|label| {
-                                                    let label_id = label.id;
-                                                    let selected =
-                                                        self.filters.label_ids.contains(&label_id);
-                                                    let board_view = board_view.clone();
+                                                        .text_sm()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("No labels on this board"),
+                                                )
+                                            })
+                                            .children(labels.iter().map(|label| {
+                                                let label_id = label.id;
+                                                let selected =
+                                                    self.filters.label_ids.contains(&label_id);
+                                                let board_view = board_view.clone();
 
-                                                    Checkbox::new((
-                                                        "filter-label",
-                                                        label_id as usize,
-                                                    ))
+                                                Checkbox::new(("filter-label", label_id as usize))
                                                     .checked(selected)
                                                     .small()
                                                     .w_full()
@@ -481,12 +496,11 @@ impl BoardView {
                                                             );
                                                         });
                                                     })
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .vertical_scrollbar(&self.filter_scroll_handle),
-                ),
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .vertical_scrollbar(&self.filter_scroll_handle),
             )
             .child(
                 div()
@@ -538,8 +552,8 @@ mod tests {
     use gpui_kit::component::v_flex;
     use gpui_kit::{
         Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, ScrollDelta,
-        ScrollHandle, ScrollWheelEvent, Styled, TestAppContext, VisualTestContext, Window, div,
-        point, px, size,
+        ScrollEvent, ScrollHandle, Styled, TestAppContext, VisualTestContext, Window, div, point,
+        px, size,
     };
     use runtime::AppRuntime;
     use sea_orm::Database;
@@ -627,44 +641,42 @@ mod tests {
             Err(error) => panic!("filter panel test database should connect: {error}"),
         };
 
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppRuntime::new(database, PathBuf::new()));
-            match cx.open_window(Default::default(), |window, cx| {
-                let view = BoardView::view(window, cx);
-                view.update(cx, |board, cx| {
-                    board.data.board_id = Some(1);
-                    board.data.lists = vec![BoardListState {
-                        id: 1,
-                        title: "List".into(),
+        });
+        let mut board_view = None;
+        let window = cx.add_window(|window, cx| {
+            let view = BoardView::view(window, cx);
+            view.update(cx, |board, cx| {
+                board.data.board_id = Some(1);
+                board.data.lists = vec![BoardListState {
+                    id: 1,
+                    title: "List".into(),
+                    board_id: 1,
+                    position: 0,
+                    workflow_role: storage::board::ListWorkflowRole::Neutral,
+                    entries: Vec::new(),
+                }];
+                board.data.labels = (1..=40)
+                    .map(|id| BoardLabel {
+                        id,
                         board_id: 1,
-                        position: 0,
-                        workflow_role: storage::board::ListWorkflowRole::Neutral,
-                        entries: Vec::new(),
-                    }];
-                    board.data.labels = (1..=40)
-                        .map(|id| BoardLabel {
-                            id,
-                            board_id: 1,
-                            name: format!("Label {id}").into(),
-                            color: "blue".into(),
-                        })
-                        .collect();
-                    board.filter_panel_open = true;
-                    cx.notify();
-                });
-                view
-            }) {
-                Ok(window) => window,
-                Err(error) => panic!("filter panel test window should open: {error}"),
-            }
+                        name: format!("Label {id}").into(),
+                        color: "blue".into(),
+                    })
+                    .collect();
+                board.filter_panel_open = true;
+                cx.notify();
+            });
+            board_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         drop(runtime_guard);
 
-        let view = match window.root(cx) {
-            Ok(view) => view,
-            Err(error) => panic!("filter panel view should exist: {error}"),
+        let Some(view) = board_view else {
+            panic!("filter panel view should exist");
         };
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.simulate_resize(size(px(1200.), px(700.)));
@@ -709,7 +721,7 @@ mod tests {
         let (scroll_handle, cx) = open_board_viewport(cx);
         let viewport = scroll_handle.bounds();
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: viewport.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
             ..Default::default()
@@ -728,7 +740,7 @@ mod tests {
         let (scroll_handle, cx) = open_board_viewport(cx);
         let viewport = scroll_handle.bounds();
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: viewport.center(),
             delta: ScrollDelta::Pixels(point(px(-100.), px(0.))),
             ..Default::default()
@@ -750,7 +762,7 @@ mod tests {
         scroll_handle.scroll_to_item(3);
         draw(cx);
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: viewport.center(),
             delta: ScrollDelta::Pixels(point(px(-1000.), px(0.))),
             ..Default::default()
@@ -758,7 +770,7 @@ mod tests {
         draw(cx);
         let end_offset = scroll_handle.offset().x;
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: viewport.center(),
             delta: ScrollDelta::Pixels(point(px(-1000.), px(0.))),
             ..Default::default()
@@ -784,7 +796,7 @@ mod tests {
             "filter options should overflow when all seeded labels do not fit"
         );
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: viewport.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
             ..Default::default()
@@ -817,55 +829,53 @@ mod tests {
             Err(error) => panic!("board list test database should connect: {error}"),
         };
 
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppRuntime::new(database, PathBuf::new()));
-            match cx.open_window(Default::default(), |window, cx| {
-                let view = BoardView::view(window, cx);
-                view.update(cx, |board, cx| {
-                    board.data.board_id = Some(1);
-                    board.data.lists = (1..=list_count)
-                        .map(|list_id| BoardListState {
-                            id: list_id,
-                            title: format!("List {list_id}").into(),
-                            board_id: 1,
-                            position: list_id as i32,
-                            workflow_role: storage::board::ListWorkflowRole::Neutral,
-                            entries: (0..30)
-                                .map(|index| BoardCardState {
-                                    id: list_id * 1000 + index,
-                                    title: format!("Card {index}").into(),
-                                    description: "".into(),
-                                    card_id: list_id,
-                                    position: index as i32,
-                                    start_on: None,
-                                    due_on: None,
-                                    completed_at: None,
-                                    cancelled_at: None,
-                                    archived: false,
-                                    reminder_enabled: false,
-                                    labels: vec![],
-                                    checklist_items: vec![],
-                                    attachments: vec![],
-                                    related_notes: vec![],
-                                })
-                                .collect(),
-                        })
-                        .collect();
-                    cx.notify();
-                });
-                view
-            }) {
-                Ok(window) => window,
-                Err(error) => panic!("board list test window should open: {error}"),
-            }
+        });
+        let mut board_view = None;
+        let window = cx.add_window(|window, cx| {
+            let view = BoardView::view(window, cx);
+            view.update(cx, |board, cx| {
+                board.data.board_id = Some(1);
+                board.data.lists = (1..=list_count)
+                    .map(|list_id| BoardListState {
+                        id: list_id,
+                        title: format!("List {list_id}").into(),
+                        board_id: 1,
+                        position: list_id as i32,
+                        workflow_role: storage::board::ListWorkflowRole::Neutral,
+                        entries: (0..30)
+                            .map(|index| BoardCardState {
+                                id: list_id * 1000 + index,
+                                title: format!("Card {index}").into(),
+                                description: "".into(),
+                                card_id: list_id,
+                                position: index as i32,
+                                start_on: None,
+                                due_on: None,
+                                completed_at: None,
+                                cancelled_at: None,
+                                archived: false,
+                                reminder_enabled: false,
+                                labels: vec![],
+                                checklist_items: vec![],
+                                attachments: vec![],
+                                related_notes: vec![],
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                cx.notify();
+            });
+            board_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         drop(runtime_guard);
 
-        let view = match window.root(cx) {
-            Ok(view) => view,
-            Err(error) => panic!("board list view should exist: {error}"),
+        let Some(view) = board_view else {
+            panic!("board list view should exist");
         };
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.simulate_resize(size(px(width), px(700.)));
@@ -887,7 +897,7 @@ mod tests {
             "list entries should overflow when thirty cards do not fit"
         );
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: viewport.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
             ..Default::default()
@@ -916,7 +926,7 @@ mod tests {
             .debug_bounds("scrollbar-overlay")
             .expect("list scrollbar");
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: viewport.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
             ..Default::default()
@@ -953,7 +963,7 @@ mod tests {
             "list entries should overflow when thirty cards do not fit"
         );
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: list_viewport.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
             ..Default::default()

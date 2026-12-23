@@ -204,9 +204,20 @@ pub struct ProjectNotesInput {
     pub project_id: Option<i64>,
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Maximum results, from 1 to 100; defaults to 50")
+        schemars(
+            description = "Page size, from 1 to 50; defaults to 20",
+            range(min = 1, max = 50)
+        )
     )]
     pub limit: Option<u64>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Pass next_after_id from the previous page; keep the same project filter",
+            range(min = 1)
+        )
+    )]
+    pub after_id: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -214,6 +225,50 @@ pub struct ProjectNotesInput {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NoteInput {
     pub note_id: i64,
+}
+
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NoteContentInput {
+    pub note_id: i64,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Unicode character offset; pass next_offset to continue; defaults to 0"
+        )
+    )]
+    pub offset: Option<usize>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Maximum Unicode characters, from 1 to 8000; defaults to 4000",
+            range(min = 1, max = 8000)
+        )
+    )]
+    pub max_chars: Option<usize>,
+}
+
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GetNotesInput {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "One to five distinct note IDs, returned in request order",
+            length(min = 1, max = 5)
+        )
+    )]
+    pub note_ids: Vec<i64>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Maximum Unicode characters per note, from 1 to 4000; defaults to 2000. Continue long notes with get_note_content",
+            range(min = 1, max = 4000)
+        )
+    )]
+    pub max_chars: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -268,9 +323,20 @@ pub struct SearchNotesInput {
     pub project_id: Option<i64>,
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Maximum results, from 1 to 100; defaults to 25")
+        schemars(
+            description = "Page size, from 1 to 50; defaults to 20",
+            range(min = 1, max = 50)
+        )
     )]
     pub limit: Option<u64>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Pass next_after_id from the previous page; keep the same query and project filter",
+            range(min = 1)
+        )
+    )]
+    pub after_id: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -662,7 +728,7 @@ pub struct EntryDetail {
     pub related_items: Vec<RelatedItemDetail>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sea_orm::FromQueryResult)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NoteSummary {
@@ -672,6 +738,36 @@ pub struct NoteSummary {
     pub project_name: Option<String>,
     pub is_pinned: bool,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NotesPage {
+    pub items: Vec<NoteSummary>,
+    pub next_after_id: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NoteContent {
+    pub id: i64,
+    pub title: String,
+    pub content: String,
+    pub updated_at: i64,
+    pub file_missing: bool,
+    pub offset: usize,
+    pub next_offset: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NoteReadResult {
+    pub note_id: i64,
+    pub data: Option<NoteContent>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]

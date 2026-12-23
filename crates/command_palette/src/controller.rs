@@ -28,7 +28,7 @@ impl CommandPaletteView {
         self.search_error = None;
         self.search_preview_scroll_pending.set(true);
         self.reset_query("Search notes, boards, cards, and entries", window, cx);
-        self.rebuild_workspace_search_index(cx);
+        self.ensure_workspace_search_index(cx);
         cx.notify();
     }
 
@@ -36,6 +36,7 @@ impl CommandPaletteView {
         self.open = true;
         self.mode = CommandPaletteMode::Themes;
         self.query.clear();
+        self.clear_search_preview(cx);
         self.cancel_search();
         self.selected_index = self
             .filtered_theme_names(cx)
@@ -66,6 +67,7 @@ impl CommandPaletteView {
         self.search_loading = false;
         self.search_error = None;
         self.selected_index = 0;
+        self.clear_search_preview(cx);
         self.scroll_handle.scroll_to_item(0);
         cx.emit(CommandPaletteEvent::Closed);
         cx.notify();
@@ -162,6 +164,7 @@ impl CommandPaletteView {
             PaletteCommandKind::CloseAllTabs => CommandPaletteEvent::CloseAllTabs,
             PaletteCommandKind::OpenSettings => CommandPaletteEvent::OpenSettings,
             PaletteCommandKind::OpenSettingsFile => CommandPaletteEvent::OpenSettingsFile,
+            PaletteCommandKind::SetupMcp => CommandPaletteEvent::SetupMcp,
             PaletteCommandKind::OpenCheatsheet => CommandPaletteEvent::OpenCheatsheet,
             PaletteCommandKind::CreateCardFromSelection => {
                 CommandPaletteEvent::CreateCardFromSelection
@@ -191,11 +194,16 @@ impl CommandPaletteView {
             self.search_error = None;
             self.search_results.clear();
             self.search_preview_scroll_pending.set(true);
+            self.refresh_search_preview(cx);
             return;
         }
 
         self.search_loading = true;
         self.search_error = None;
+        self.refresh_search_preview(cx);
+        if self.search_index_build_task.is_some() {
+            return;
+        }
 
         let app_runtime = cx.global::<AppRuntime>().clone();
         self.search_debounce_task = Some(cx.spawn(async move |this, cx| {
@@ -220,17 +228,20 @@ impl CommandPaletteView {
                         this.search_results = results;
                         this.search_error = None;
                         this.search_preview_scroll_pending.set(true);
+                        this.refresh_search_preview(cx);
                     }
                     Ok(Err(err)) => {
                         this.search_results.clear();
                         this.search_error =
                             Some(SharedString::from(format!("Search failed: {err}")));
+                        this.refresh_search_preview(cx);
                     }
                     Err(err) => {
                         this.search_results.clear();
                         this.search_error = Some(SharedString::from(format!(
                             "Workspace search task failed: {err}"
                         )));
+                        this.refresh_search_preview(cx);
                     }
                 }
                 cx.notify();
@@ -239,22 +250,27 @@ impl CommandPaletteView {
         }));
     }
 
-    fn rebuild_workspace_search_index(&mut self, cx: &mut Context<Self>) {
+    fn ensure_workspace_search_index(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.search_index_build_task.is_some() {
+            return false;
+        }
+
         let app_runtime = cx.global::<AppRuntime>().clone();
-        cx.spawn(async move |this, cx| {
+        self.search_index_build_task = Some(cx.spawn(async move |this, cx| {
             let result = app_runtime
                 .spawn_store(cx.background_executor(), |store| async move {
-                    search::rebuild_search_index(&store).await
+                    search::ensure_search_index(&store).await
                 })
                 .await;
 
             this.update(cx, |this, cx| {
-                if this.mode != CommandPaletteMode::Search {
+                this.search_index_build_task = None;
+                if !this.open || this.mode != CommandPaletteMode::Search {
                     return;
                 }
 
                 match result {
-                    Ok(Ok(())) => {
+                    Ok(Ok(_)) => {
                         this.search_error = None;
                         this.run_workspace_search(cx);
                     }
@@ -276,8 +292,8 @@ impl CommandPaletteView {
                 }
             })
             .ok();
-        })
-        .detach();
+        }));
+        true
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -307,6 +323,7 @@ impl CommandPaletteView {
         };
         if self.mode == CommandPaletteMode::Search {
             self.search_preview_scroll_pending.set(true);
+            self.refresh_search_preview(cx);
         }
         self.scroll_handle.scroll_to_item(self.selected_index);
 
@@ -357,6 +374,11 @@ impl CommandPaletteView {
             input.focus(window, cx);
         });
         self.suppress_input_event = false;
+        if self.mode == CommandPaletteMode::Search {
+            self.refresh_search_preview(cx);
+        } else {
+            self.clear_search_preview(cx);
+        }
     }
 
     fn cancel_search(&mut self) {
@@ -369,8 +391,7 @@ impl CommandPaletteView {
 mod tests {
     use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
-    use entity::note;
-    use gpui_kit::AppContext as _;
+    use entity::{board, card, entry, note};
     use migration::{Migrator, MigratorTrait};
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, Database};
 
@@ -396,6 +417,54 @@ mod tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
+    }
+
+    #[gpui_kit::test]
+    fn mcp_setup_is_searchable_and_only_emits_when_selected(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(gpui_kit::component::Theme::default());
+            gpui_kit::init(cx);
+        });
+        let (palette, cx) = cx.add_window_view(CommandPaletteView::new);
+        let invocations = Rc::new(std::cell::Cell::new(0));
+        cx.update(|_, cx| {
+            let invocations = invocations.clone();
+            cx.subscribe(&palette, move |_, event: &CommandPaletteEvent, _| {
+                if matches!(event, CommandPaletteEvent::SetupMcp) {
+                    invocations.set(invocations.get() + 1);
+                }
+            })
+            .detach();
+        });
+        let command = palette.update(cx, |palette, _| {
+            for query in ["mcp", "codex", "opencode"] {
+                palette.query = query.into();
+                assert!(
+                    palette
+                        .command_palette_commands()
+                        .iter()
+                        .any(|command| command.label == "Setup Castle MCP")
+                );
+            }
+            palette
+                .command_palette_commands()
+                .into_iter()
+                .find(|command| command.label == "Setup Castle MCP")
+                .expect("setup command")
+        });
+        assert_eq!(
+            invocations.get(),
+            0,
+            "listing and filtering must never start setup"
+        );
+        cx.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.execute_palette_command(command, window, cx)
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(invocations.get(), 1);
+        assert!(!palette.read_with(cx, |palette, _| palette.open));
     }
 
     #[gpui_kit::test]
@@ -430,17 +499,16 @@ mod tests {
         let settings_dir = tempfile::tempdir().expect("settings directory should be created");
 
         let mut palette = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(settings_dir.path()));
             cx.set_global(app_runtime);
-            cx.open_window(Default::default(), |window, cx| {
-                let view = CommandPaletteView::view(window, cx);
-                palette = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("search test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = CommandPaletteView::view(window, cx);
+            palette = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let palette = palette.expect("command palette should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
@@ -460,12 +528,20 @@ mod tests {
         cx.update(|window, cx| {
             palette.update(cx, |palette, cx| {
                 palette.open_workspace_search(window, cx);
+                assert!(palette.search_index_build_task.is_some());
+                palette.close(window, cx);
+                palette.open_workspace_search(window, cx);
+                assert!(palette.search_index_build_task.is_some());
             });
+        });
+        cx.simulate_input("needle");
+        palette.read_with(&cx, |palette, _| {
+            assert!(palette.search_index_build_task.is_some());
+            assert!(palette.search_debounce_task.is_none());
+            assert!(palette.search_loading);
         });
         finish_search(&palette, &mut cx);
 
-        cx.simulate_input("needle");
-        finish_search(&palette, &mut cx);
         draw(&mut cx);
         assert!(cx.debug_bounds("search-result-preview-content").is_some());
         assert!(cx.debug_bounds("search-result-count").is_some());
@@ -532,5 +608,120 @@ mod tests {
         assert_eq!(opened_results.len(), 1);
         assert_eq!(opened_results[0].title, "Search regression note");
         assert_eq!(opened_results[0].kind, search::SearchResultKind::Note);
+    }
+
+    #[gpui_kit::test]
+    fn workspace_search_shows_card_description_match_after_open_and_typing(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Runtime::new().expect("Tokio test runtime should start");
+        let _runtime_guard = runtime.enter();
+        cx.executor().allow_parking();
+
+        let db = runtime
+            .block_on(async {
+                let db = Database::connect("sqlite::memory:").await?;
+                Migrator::up(&db, None).await?;
+                board::ActiveModel {
+                    id: Set(7),
+                    title: Set("Creative work".to_string()),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await?;
+                card::ActiveModel {
+                    id: Set(1),
+                    title: Set("Ideas".to_string()),
+                    board_id: Set(7),
+                    position: Set(0),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await?;
+                entry::ActiveModel {
+                    id: Set(24),
+                    title: Set("Drawing Board".to_string()),
+                    description: Set(test_support::fixtures::DRAWING_BOARD_DESCRIPTION
+                        .trim_end()
+                        .to_string()),
+                    card_id: Set(1),
+                    position: Set(0),
+                    due_on: Set(Some("2026-09-30".to_string())),
+                    reminder_enabled: Set(true),
+                    archived: Set(false),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(db)
+            })
+            .expect("card description test database should initialize");
+        let app_runtime = AppRuntime::new(Arc::new(db), PathBuf::new());
+        let settings_dir = tempfile::tempdir().expect("settings directory should be created");
+
+        let mut palette = None;
+        cx.update(|cx| {
+            cx.set_global(gpui_kit::component::Theme::default());
+            gpui_kit::init(cx);
+            cx.set_global(AppSettings::load(settings_dir.path()));
+            cx.set_global(app_runtime);
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = CommandPaletteView::view(window, cx);
+            palette = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let palette = palette.expect("command palette should exist");
+        let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(800.)));
+
+        cx.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open_workspace_search(window, cx);
+                assert!(palette.search_index_build_task.is_some());
+            });
+        });
+        cx.simulate_input("In the future");
+        palette.read_with(&cx, |palette, _| {
+            assert_eq!(palette.query, "In the future");
+            assert!(palette.search_loading);
+        });
+        finish_search(&palette, &mut cx);
+        draw(&mut cx);
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("search-no-results").is_none());
+        assert!(cx.debug_bounds("search-result-count").is_some());
+        assert!(cx.debug_bounds("search-result-preview-content").is_some());
+        palette.read_with(&cx, |palette, cx| {
+            assert!(palette.is_open());
+            assert!(palette.mode == CommandPaletteMode::Search);
+            assert_eq!(palette.query, "In the future");
+            assert_eq!(palette.selected_index, 0);
+            assert!(palette.search_error.is_none());
+            assert_eq!(palette.search_results.len(), 1);
+            let result = &palette.search_results[0];
+            assert_eq!(result.kind, search::SearchResultKind::Entry);
+            assert_eq!(result.item_id, 24);
+            assert_eq!(result.open_id, 7);
+            assert_eq!(result.title, "Drawing Board");
+            assert_eq!(
+                result.parent_title.as_deref(),
+                Some("Creative work / Ideas")
+            );
+
+            let preview = palette
+                .search_preview_text
+                .as_ref()
+                .expect("the selected card result should have a visible Markdown preview");
+            preview.read_with(cx, |state, _| {
+                let rendered = state.rendered_text();
+                assert!(rendered.as_str().contains("In the future"));
+            });
+        });
+
+        cx.run_until_parked();
+        cx.quit();
+        cx.run_until_parked();
     }
 }

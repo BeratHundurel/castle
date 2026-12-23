@@ -29,7 +29,7 @@ struct MarkdownHeading {
     title: String,
     source_line: usize,
     source_column: usize,
-    source_line_offset: usize,
+    preview_source_offset: usize,
     source_byte_offset: usize,
 }
 
@@ -171,14 +171,14 @@ impl MarkdownOutline {
         let mut in_fence = false;
         let mut fence_marker = None::<char>;
         let mut previous_line = None::<(&str, usize, usize, usize)>;
-        let mut line_offset = 0usize;
+        let mut preview_offset = 0usize;
         let frontmatter_line_count = yaml_frontmatter_line_count(source);
 
         for (line_index, line) in source.lines().enumerate() {
             let source_byte_offset = line.as_ptr() as usize - source.as_ptr() as usize;
             if frontmatter_line_count.is_some_and(|end| line_index < end) {
                 previous_line = None;
-                line_offset = line_offset.saturating_add(line.len()).saturating_add(1);
+                preview_offset = preview_offset.saturating_add(line.len()).saturating_add(1);
                 continue;
             }
 
@@ -209,7 +209,7 @@ impl MarkdownOutline {
                             title,
                             source_line: line_index,
                             source_column: line.len().saturating_sub(trimmed.len()),
-                            source_line_offset: line_offset,
+                            preview_source_offset: preview_offset,
                             source_byte_offset,
                         });
                     }
@@ -222,7 +222,7 @@ impl MarkdownOutline {
                     } else {
                         None
                     };
-                    if let (Some(level), Some((previous, line, offset, byte_offset))) =
+                    if let (Some(level), Some((previous, line, preview_offset, byte_offset))) =
                         (level, previous_line)
                     {
                         let previous = previous.trim();
@@ -232,7 +232,7 @@ impl MarkdownOutline {
                                 title: clean_heading(previous),
                                 source_line: line,
                                 source_column: 0,
-                                source_line_offset: offset,
+                                preview_source_offset: preview_offset,
                                 source_byte_offset: byte_offset,
                             });
                         }
@@ -240,8 +240,8 @@ impl MarkdownOutline {
                 }
             }
 
-            previous_line = Some((line, line_index, line_offset, source_byte_offset));
-            line_offset = line_offset.saturating_add(line.len()).saturating_add(1);
+            previous_line = Some((line, line_index, preview_offset, source_byte_offset));
+            preview_offset = preview_offset.saturating_add(line.len()).saturating_add(1);
         }
 
         headings.sort_by_key(|heading| heading.source_line);
@@ -269,13 +269,13 @@ impl MarkdownOutline {
                     .map(|next| next.source_byte_offset)
                     .unwrap_or(source.len());
                 sections.push(markdown_section(source, heading.source_byte_offset, end));
-                section_offsets.push(heading.source_line_offset);
+                section_offsets.push(heading.preview_source_offset);
                 OutlineRow {
                     node_index: Some(index),
                     title: heading.title.clone(),
                     depth: usize::from(heading.level.saturating_sub(1)),
                     source_offset: heading
-                        .source_line_offset
+                        .source_byte_offset
                         .saturating_add(heading.source_column),
                     source_line: heading.source_line,
                     preview_section_index: Some(index + section_offset),
@@ -658,6 +658,32 @@ mod tests {
     };
     use test_support as test_alloc;
 
+    const CRLF_OUTLINE_SOURCE: &str = "Smart pairing stays available in the editor.\r\n\
+It leaves existing text and focus unchanged.\r\n\
+\r\n\
+## Paste a link without leaving the keyboard\r\n\
+1. Select a short, single-line label.\r\n";
+    const CRLF_OUTLINE_HEADING: &str = "## Paste a link without leaving the keyboard";
+    const CRLF_OUTLINE_TITLE: &str = "Paste a link without leaving the keyboard";
+
+    struct MarkdownEditorFixture {
+        state: gpui_kit::Entity<gpui_kit::component::input::EditorState>,
+    }
+
+    impl gpui_kit::Render for MarkdownEditorFixture {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            use gpui_kit::prelude::*;
+
+            gpui_kit::div()
+                .size_full()
+                .child(gpui_kit::component::input::Editor::new(&self.state).size_full())
+        }
+    }
+
     #[test]
     fn preview_section_snapshots_share_markdown_content() {
         const SECTION_BYTES: usize = 128 * 1024;
@@ -933,8 +959,9 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_crlf_heading_sections_and_offsets_like_lf() {
-        let outline = MarkdownOutline::parse("Intro\r\n# One\r\nBody\r\n## Two\r\nLast\r\n");
+    fn normalizes_crlf_preview_offsets_but_keeps_editor_offsets_exact() {
+        let source = "Intro\r\n# One\r\nBody\r\n## Two\r\nLast\r\n";
+        let outline = MarkdownOutline::parse(source);
 
         assert_eq!(
             outline
@@ -942,7 +969,18 @@ mod tests {
                 .iter()
                 .map(|item| (item.title.as_str(), item.source_line, item.source_offset))
                 .collect::<Vec<_>>(),
-            vec![("One", 1, 6), ("Two", 3, 17)]
+            vec![
+                (
+                    "One",
+                    1,
+                    source.find("# One").expect("first heading should exist")
+                ),
+                (
+                    "Two",
+                    3,
+                    source.find("## Two").expect("second heading should exist")
+                ),
+            ]
         );
         assert_eq!(
             outline
@@ -953,6 +991,75 @@ mod tests {
             vec!["Intro", "# One\nBody", "## Two\nLast"]
         );
         assert_eq!(outline.section_offsets, vec![0, 6, 17]);
+    }
+
+    #[test]
+    fn outline_navigation_targets_heading_after_crlf_prose() {
+        let outline = MarkdownOutline::parse(CRLF_OUTLINE_SOURCE);
+        let row = outline
+            .items
+            .iter()
+            .find(|item| item.title == CRLF_OUTLINE_TITLE)
+            .expect("the target heading should be in the outline");
+        let expected_offset = CRLF_OUTLINE_SOURCE
+            .find(CRLF_OUTLINE_HEADING)
+            .expect("target source heading should exist");
+
+        assert_eq!(row.source_offset, expected_offset);
+        assert_eq!(
+            &CRLF_OUTLINE_SOURCE[row.source_offset..row.source_offset + CRLF_OUTLINE_HEADING.len()],
+            CRLF_OUTLINE_HEADING
+        );
+    }
+
+    #[gpui_kit::test]
+    fn outline_selection_maps_crlf_source_offset_to_editor_heading(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, component::input::RopeExt as _};
+
+        let outline = MarkdownOutline::parse(CRLF_OUTLINE_SOURCE);
+        let row = outline
+            .items
+            .iter()
+            .find(|item| item.title == CRLF_OUTLINE_TITLE)
+            .expect("the target heading should be in the outline")
+            .clone();
+        let expected_offset = CRLF_OUTLINE_SOURCE
+            .find(CRLF_OUTLINE_HEADING)
+            .expect("target heading should exist");
+
+        cx.update(gpui_kit::init);
+        let mut editor_state = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| {
+                gpui_kit::component::input::EditorState::new(window, cx)
+                    .default_value(CRLF_OUTLINE_SOURCE)
+            });
+            editor_state = Some(state.clone());
+            MarkdownEditorFixture { state }
+        });
+        let state = editor_state.expect("editor fixture should retain its state");
+
+        cx.update(|window, cx| {
+            state.update(cx, |editor, cx| {
+                let position = editor.text().offset_to_position(row.source_offset);
+                editor.set_cursor_position(position, window, cx);
+
+                assert_eq!(row.source_offset, expected_offset);
+                assert_eq!(position.line as usize, row.source_line);
+                assert_eq!(position.character, 0);
+                assert_eq!(editor.cursor(), expected_offset);
+                assert_eq!(editor.cursor_position(), position);
+                assert_eq!(
+                    editor
+                        .text()
+                        .slice(row.source_offset..row.source_offset + CRLF_OUTLINE_HEADING.len(),)
+                        .to_string(),
+                    CRLF_OUTLINE_HEADING
+                );
+            });
+        });
     }
 
     #[test]

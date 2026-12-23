@@ -15,6 +15,7 @@ pub(super) struct OutlineSourceHighlight {
 
 #[derive(Clone, Debug)]
 pub enum DocumentEditorEvent {
+    Export(workspace::DocumentExportAction),
     PathChanged,
     Saved(u32),
     WorkspaceLinksChanged,
@@ -74,6 +75,7 @@ pub(super) struct AnalysisState {
     pub(super) outline_transition_epoch: usize,
     pub(super) outline_selected: Option<usize>,
     pub(super) outline_navigation_generation: u64,
+    pub(super) source_navigation_generation: u64,
     pub(super) outline_source_highlight: Option<OutlineSourceHighlight>,
     pub(super) outline_source_highlight_task: Option<Task<()>>,
     pub(super) source_bounds_mode: Option<EditorMode>,

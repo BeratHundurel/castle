@@ -1,13 +1,10 @@
 use gpui_kit::component::input::RopeExt as _;
-use gpui_kit::{Context, EntityInputHandler, Focusable as _, KeyDownEvent, Window};
+use gpui_kit::{Context, EntityInputHandler, Focusable as _, Window};
 use std::ops::Range;
 
 use super::action::{MoveLineDown, MoveLineUp, ToggleTask};
 use super::vim::VimMode;
 use super::{DocumentEditorView, DocumentKind};
-
-const APOSTROPHE: char = '\u{27}';
-const BACKTICK: char = '\u{60}';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LineMoveDirection {
@@ -37,74 +34,7 @@ pub(super) struct FootnoteEdit {
     pub(super) cursor: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct PairEdit {
-    replacement_range: Range<usize>,
-    replacement: String,
-    cursor: usize,
-}
-
 impl DocumentEditorView {
-    pub(super) fn on_smart_edit_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.source_editor_is_active(window, cx) || event.is_held {
-            return;
-        }
-
-        let Some(character) = key_character(event) else {
-            return;
-        };
-
-        if !is_smart_edit_character(character) {
-            return;
-        }
-
-        let text = self.editor.read(cx).text().to_string();
-        let selected_range = self.editor.read(cx).selected_range();
-        let cursor = self.editor.read(cx).cursor().min(text.len());
-
-        if let Some(closing) = closing_character(character)
-            && selected_range.is_empty()
-            && text
-                .get(cursor..)
-                .is_some_and(|remaining| remaining.starts_with(closing))
-        {
-            let next_cursor = cursor + closing.len_utf8();
-            self.editor.update(cx, |editor, cx| {
-                editor.set_selected_range(next_cursor..next_cursor, cx);
-                editor.focus(window, cx);
-            });
-            window.prevent_default();
-            cx.stop_propagation();
-            return;
-        }
-
-        let Some(edit) = pair_edit(&text, selected_range, cursor, character) else {
-            return;
-        };
-
-        self.editor.update(cx, |editor, cx| {
-            let rope = editor.text();
-            let start = rope.offset_to_offset_utf16(edit.replacement_range.start);
-            let end = rope.offset_to_offset_utf16(edit.replacement_range.end);
-            EntityInputHandler::replace_text_in_range(
-                editor,
-                Some(start..end),
-                &edit.replacement,
-                window,
-                cx,
-            );
-            editor.set_selected_range(edit.cursor..edit.cursor, cx);
-            editor.focus(window, cx);
-        });
-        window.prevent_default();
-        cx.stop_propagation();
-    }
-
     pub(super) fn on_action_move_line_up(
         &mut self,
         _: &MoveLineUp,
@@ -235,77 +165,6 @@ impl DocumentEditorView {
             && !(self.vim_is_enabled() && self.vim_mode() != VimMode::Insert)
             && self.editor.focus_handle(cx).is_focused(window)
     }
-}
-
-fn key_character(event: &KeyDownEvent) -> Option<char> {
-    event
-        .keystroke
-        .key_char
-        .as_deref()
-        .and_then(single_character)
-        .or_else(|| single_character(&event.keystroke.key))
-}
-
-fn single_character(value: &str) -> Option<char> {
-    let mut characters = value.chars();
-    let character = characters.next()?;
-    characters.next().is_none().then_some(character)
-}
-
-fn pair_for_character(character: char) -> Option<(char, char)> {
-    match character {
-        '(' => Some(('(', ')')),
-        '[' => Some(('[', ']')),
-        '{' => Some(('{', '}')),
-        '"' => Some(('"', '"')),
-        APOSTROPHE => Some((APOSTROPHE, APOSTROPHE)),
-        BACKTICK => Some((BACKTICK, BACKTICK)),
-        _ => None,
-    }
-}
-
-fn closing_character(character: char) -> Option<char> {
-    match character {
-        ')' | ']' | '}' | '"' => Some(character),
-        APOSTROPHE | BACKTICK => Some(character),
-        _ => None,
-    }
-}
-
-fn is_smart_edit_character(character: char) -> bool {
-    pair_for_character(character).is_some() || closing_character(character).is_some()
-}
-
-fn should_pair_character(text: &str, cursor: usize, character: char, has_selection: bool) -> bool {
-    if has_selection || (character != '"' && character != APOSTROPHE) {
-        return true;
-    }
-
-    text.get(..cursor)
-        .and_then(|before| before.chars().next_back())
-        .is_none_or(|previous| !previous.is_alphanumeric())
-}
-
-fn pair_edit(
-    text: &str,
-    selected_range: Range<usize>,
-    cursor: usize,
-    character: char,
-) -> Option<PairEdit> {
-    let (opening, closing) = pair_for_character(character)?;
-    if !should_pair_character(text, cursor, character, !selected_range.is_empty()) {
-        return None;
-    }
-
-    let selected = text.get(selected_range.clone())?;
-    let replacement = format!("{opening}{selected}{closing}");
-    let cursor = selected_range.start + opening.len_utf8() + selected.len();
-
-    Some(PairEdit {
-        replacement_range: selected_range,
-        replacement,
-        cursor,
-    })
 }
 
 pub(super) fn smart_link_target(text: &str) -> Option<&str> {
@@ -722,48 +581,6 @@ pub(super) fn insert_footnote_edit(text: &str, selection: Range<usize>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn identifies_pairs_and_closers() {
-        assert_eq!(pair_for_character('('), Some(('(', ')')));
-        assert_eq!(pair_for_character(BACKTICK), Some((BACKTICK, BACKTICK)));
-        assert_eq!(pair_for_character(')'), None);
-        assert_eq!(closing_character(']'), Some(']'));
-        assert_eq!(closing_character('a'), None);
-    }
-
-    #[test]
-    fn only_delimiters_need_smart_edit_document_context() {
-        assert!(!is_smart_edit_character('a'));
-        assert!(!is_smart_edit_character(' '));
-        assert!(is_smart_edit_character('('));
-        assert!(is_smart_edit_character(']'));
-    }
-
-    #[test]
-    fn avoids_pairing_apostrophes_inside_words() {
-        assert!(!should_pair_character("don", 3, APOSTROPHE, false));
-        assert!(should_pair_character("word ", 5, APOSTROPHE, false));
-        assert!(should_pair_character("word", 4, APOSTROPHE, true));
-    }
-
-    #[test]
-    fn pairs_a_unicode_selection_and_places_the_cursor_inside_it() {
-        assert_eq!(
-            pair_edit("a中b", 1..4, 4, '('),
-            Some(PairEdit {
-                replacement_range: 1..4,
-                replacement: "(中)".to_string(),
-                cursor: 5,
-            })
-        );
-    }
-
-    #[test]
-    fn rejects_non_boundary_pair_selections_without_panicking() {
-        assert_eq!(pair_edit("a中b", 2..4, 4, '('), None);
-        assert_eq!(pair_edit("don't", 5..5, 5, APOSTROPHE), None);
-    }
 
     #[test]
     fn recognizes_http_targets_and_trims_clipboard_newlines() {

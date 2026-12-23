@@ -864,14 +864,13 @@ mod tests {
         cx.update(gpui_kit::init);
         let directory = tempfile::tempdir().expect("isolated settings directory");
         let mut view = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(AppSettings::load(directory.path()));
-            cx.open_window(Default::default(), |window, cx| {
-                let settings = SettingsDocumentView::view(window, cx);
-                view = Some(settings.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(settings, window, cx))
-            })
-            .expect("settings test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let settings = SettingsDocumentView::view(window, cx);
+            view = Some(settings.clone());
+            gpui_kit::component::Root::new(settings, window, cx)
         });
         let _view = view.expect("settings view should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);

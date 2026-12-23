@@ -843,19 +843,17 @@ mod tests {
             )
             .expect("board");
         let mut navigation = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(runtime::AppRuntime::new(store, std::env::temp_dir()));
-            cx.open_window(Default::default(), |window, cx| {
-                let board_view = BoardView::view(window, cx);
-                board_view.update(cx, |view, cx| view.load_board(board.id as u32, cx));
-                let host =
-                    cx.new(|cx| BoardNavigation::new(board.id as u32, board_view, window, cx));
-                navigation = Some(host.clone());
-                let frame = cx.new(|_| ShellFrame(host));
-                cx.new(|cx| gpui_kit::component::Root::new(frame, window, cx))
-            })
-            .expect("window")
+        });
+        let window = cx.add_window(|window, cx| {
+            let board_view = BoardView::view(window, cx);
+            board_view.update(cx, |view, cx| view.load_board(board.id as u32, cx));
+            let host = cx.new(|cx| BoardNavigation::new(board.id as u32, board_view, window, cx));
+            navigation = Some(host.clone());
+            let frame = cx.new(|_| ShellFrame(host));
+            gpui_kit::component::Root::new(frame, window, cx)
         });
         let host = navigation.expect("host");
         let mut cx = VisualTestContext::from_window(window.into(), cx);

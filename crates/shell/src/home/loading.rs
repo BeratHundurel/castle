@@ -1,5 +1,5 @@
 use super::*;
-use chrono::NaiveDate;
+use calendar::CalendarDate;
 use runtime::AppRuntime;
 use storage::{MutationOrigin, workspace::api};
 
@@ -356,14 +356,14 @@ impl AppShell {
     fn save_planner_reschedule(
         &mut self,
         entry_id: u32,
-        date: NaiveDate,
+        date: CalendarDate,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.home.rescheduling {
             return;
         }
-        let due_on = date.format("%Y-%m-%d").to_string();
+        let due_on = date.to_string();
         self.home.rescheduling = true;
         self.home.planner_action_error = None;
         cx.notify();
@@ -410,8 +410,9 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PlannerCalendarPicker {
-        let selected_date =
-            due_on.and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok());
+        let selected_date = due_on
+            .and_then(|date| CalendarDate::parse(date).ok())
+            .and_then(CalendarDate::to_picker_date);
         let state = cx.new(|cx| {
             let mut state = CalendarState::new(window, cx);
             state.set_date(Date::Single(selected_date), window, cx);
@@ -423,9 +424,11 @@ impl AppShell {
                 &state,
                 window,
                 move |this, _, event: &CalendarEvent, window, cx| {
-                    if let CalendarEvent::Selected(Date::Single(Some(date))) = event {
+                    if let CalendarEvent::Selected(Date::Single(Some(date))) = event
+                        && let Some(date) = CalendarDate::from_picker_date(*date)
+                    {
                         this.home.open_planner_date_picker = None;
-                        this.save_planner_reschedule(entry_id, *date, window, cx);
+                        this.save_planner_reschedule(entry_id, date, window, cx);
                     }
                 },
             ),

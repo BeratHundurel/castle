@@ -22,7 +22,9 @@ impl BoardView {
                 .any(|property| property.id == property_id && property.kind == PropertyKind::Date)
         {
             let date = value.and_then(|value| match value {
-                PropertyValue::Date(value) => NaiveDate::parse_from_str(value, "%Y-%m-%d").ok(),
+                PropertyValue::Date(value) => CalendarDate::parse(value)
+                    .ok()
+                    .and_then(CalendarDate::to_picker_date),
                 _ => None,
             });
             self.properties

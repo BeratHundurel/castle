@@ -1,41 +1,87 @@
 use super::*;
+use crate::workspace::api::{NoteSummary, NotesPage, ProjectNotesInput};
+use sea_orm::{JoinType, RelationTrait};
+
+pub(super) fn bounded_limit(value: Option<u64>, default: u64, maximum: u64) -> Result<u64> {
+    let value = value.unwrap_or(default);
+    if !(1..=maximum).contains(&value) {
+        bail!("limit must be between 1 and {maximum}");
+    }
+    Ok(value)
+}
+
+pub(super) fn active_notes_query() -> sea_orm::Select<Note> {
+    Note::find()
+        .join(JoinType::LeftJoin, note::Relation::Project.def())
+        .filter(note::Column::DeletedAt.is_null())
+        .filter(
+            Condition::any().add(note::Column::ProjectId.is_null()).add(
+                Condition::all()
+                    .add(project::Column::Id.is_not_null())
+                    .add(project::Column::DeletedAt.is_null())
+                    .add(project::Column::Archived.eq(false)),
+            ),
+        )
+}
+
+fn note_summary_query() -> sea_orm::Select<Note> {
+    active_notes_query()
+        .select_only()
+        .columns([
+            note::Column::Id,
+            note::Column::Title,
+            note::Column::ProjectId,
+            note::Column::IsPinned,
+            note::Column::UpdatedAt,
+        ])
+        .column_as(project::Column::Name, "project_name")
+}
 
 impl<C> Store<C>
 where
     C: ConnectionTrait + TransactionTrait + Send + Sync + 'static,
 {
-    pub async fn list_notes(
-        &self,
-        project_id: Option<i64>,
-        limit: Option<u64>,
-    ) -> Result<Vec<NoteSummary>> {
-        if let Some(project_id) = project_id {
+    pub async fn list_notes(&self, input: ProjectNotesInput) -> Result<NotesPage> {
+        if let Some(project_id) = input.project_id {
             self.active_project(project_id).await?;
         }
-
-        let projects = self.active_project_map().await?;
-        let mut query = Note::find().filter(note::Column::DeletedAt.is_null());
-
-        if let Some(project_id) = project_id {
+        let mut query = note_summary_query();
+        if let Some(project_id) = input.project_id {
             query = query.filter(note::Column::ProjectId.eq(project_id));
         }
+        self.notes_page(query, input.limit, input.after_id).await
+    }
 
-        let notes = query
-            .order_by_desc(note::Column::IsPinned)
-            .order_by_desc(note::Column::UpdatedAt)
+    async fn notes_page(
+        &self,
+        mut query: sea_orm::Select<Note>,
+        limit: Option<u64>,
+        after_id: Option<i64>,
+    ) -> Result<NotesPage> {
+        let limit = bounded_limit(limit, 20, 50)? as usize;
+        if let Some(after_id) = after_id {
+            if after_id < 1 {
+                bail!("after_id must be a positive note ID");
+            }
+            query = query.filter(note::Column::Id.gt(after_id));
+        }
+        let mut items = query
             .order_by_asc(note::Column::Id)
-            .limit(limit.unwrap_or(50).clamp(1, 100))
+            .limit((limit + 1) as u64)
+            .into_model::<NoteSummary>()
             .all(self.db.as_ref())
             .await?;
-
-        Ok(notes
-            .into_iter()
-            .filter(|note| {
-                note.project_id
-                    .is_none_or(|project_id| projects.contains_key(&project_id))
-            })
-            .map(|note| note_summary(note, &projects))
-            .collect())
+        let has_more = items.len() > limit;
+        items.truncate(limit);
+        let next_after_id = if has_more {
+            items.last().map(|item| item.id)
+        } else {
+            None
+        };
+        Ok(NotesPage {
+            items,
+            next_after_id,
+        })
     }
 
     pub async fn get_note(&self, note_id: i64) -> Result<NoteDetail> {
@@ -56,7 +102,7 @@ where
         })
     }
 
-    pub async fn search_notes(&self, input: SearchNotesInput) -> Result<Vec<NoteSummary>> {
+    pub async fn search_notes(&self, input: SearchNotesInput) -> Result<NotesPage> {
         let query_text = input.query.trim();
         if query_text.is_empty() {
             bail!("query must not be empty");
@@ -64,33 +110,17 @@ where
         if let Some(project_id) = input.project_id {
             self.active_project(project_id).await?;
         }
-        let projects = self.active_project_map().await?;
-        let mut query = Note::find()
-            .filter(note::Column::DeletedAt.is_null())
-            .filter(
-                Condition::any()
-                    .add(note::Column::Title.contains(query_text))
-                    .add(note::Column::CachedContent.contains(query_text)),
-            );
+        let mut query = note_summary_query().filter(
+            Condition::any()
+                .add(note::Column::Title.contains(query_text))
+                .add(note::Column::CachedContent.contains(query_text)),
+        );
 
         if let Some(project_id) = input.project_id {
             query = query.filter(note::Column::ProjectId.eq(project_id));
         }
 
-        let notes = query
-            .order_by_desc(note::Column::UpdatedAt)
-            .limit(input.limit.unwrap_or(25).clamp(1, 100))
-            .all(self.db.as_ref())
-            .await?;
-
-        Ok(notes
-            .into_iter()
-            .filter(|note| {
-                note.project_id
-                    .is_none_or(|project_id| projects.contains_key(&project_id))
-            })
-            .map(|note| note_summary(note, &projects))
-            .collect())
+        self.notes_page(query, input.limit, input.after_id).await
     }
 
     pub async fn create_note(&self, input: CreateNoteInput) -> Result<NoteDetail> {
@@ -220,5 +250,44 @@ where
         .update(self.db.as_ref())
         .await?;
         self.note_detail(note).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listing_uses_one_summary_query_with_only_one_lookahead_row() -> Result<()> {
+        let db = sea_orm::MockDatabase::new(sea_orm::DbBackend::Sqlite)
+            .append_query_results([Vec::<note::Model>::new()])
+            .into_connection();
+        let store = Store::new(db.clone());
+        store
+            .list_notes(ProjectNotesInput {
+                project_id: None,
+                limit: None,
+                after_id: Some(100),
+            })
+            .await?;
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1);
+        let statement = &log[0].statements()[0];
+        assert!(!statement.sql.contains("cached_content"));
+        assert!(!statement.sql.contains("external_file_base_content"));
+        assert!(!statement.sql.contains("file_path"));
+        assert!(!statement.sql.contains("OFFSET"));
+        assert!(!statement.sql.contains("COUNT"));
+        assert!(statement.sql.contains("LEFT JOIN"));
+        assert!(statement.sql.contains("LIMIT"));
+        assert_eq!(
+            statement.values,
+            Some(sea_orm::Values(vec![
+                false.into(),
+                100_i64.into(),
+                21_u64.into()
+            ]))
+        );
+        Ok(())
     }
 }

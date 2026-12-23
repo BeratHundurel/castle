@@ -27,7 +27,7 @@ use crate::workspace::api::{
     CreateBoardInput, CreateBoardLabelInput, CreateEntryInput, CreateInboxTaskInput,
     CreateListInput, CreateNoteInput, CreateProjectInput, EntryDetail, EntryLifecycleState,
     LabelDetail, ListDetail, MoveEntryInput, MoveNoteInput, NoteDetail, NoteLinkDetail,
-    NoteLinksDetail, NoteSummary, NoteWorkspaceRelationInput, ProjectSummary, RelatedItemDetail,
+    NoteLinksDetail, NoteWorkspaceRelationInput, ProjectSummary, RelatedItemDetail,
     RenameBoardInput, RenameListInput, RenameProjectInput, SearchEntriesInput, SearchNotesInput,
     SetEntryLabelInput, SetEntryLifecycleInput, SetEntryReminderInput, SetEntryScheduleInput,
     SetListWorkflowRoleInput, UpdateChecklistItemInput, UpdateEntryInput, UpdateNoteInput,
@@ -39,6 +39,7 @@ use crate::store::Store;
 mod boards;
 mod entries;
 mod mapping;
+mod note_reads;
 mod notes;
 mod projects;
 mod properties;

@@ -197,10 +197,11 @@ async fn creates_searches_updates_and_moves_notes() -> Result<()> {
             query: "note tools".to_string(),
             project_id: Some(project.id),
             limit: None,
+            after_id: None,
         })
         .await?;
-    assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].id, created.id);
+    assert_eq!(matches.items.len(), 1);
+    assert_eq!(matches.items[0].id, created.id);
 
     let updated = store
         .update_note(UpdateNoteInput {

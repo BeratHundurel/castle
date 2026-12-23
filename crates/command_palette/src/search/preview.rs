@@ -1,10 +1,9 @@
-use gpui_kit::component::{ActiveTheme, h_flex, text::TextViewStyle};
-use gpui_kit::{
-    Context, HighlightStyle, IntoElement, ParentElement, SharedString, Styled, StyledText, div, px,
-    relative,
-};
+use gpui_kit::component::{ActiveTheme, text::TextViewStyle};
+use gpui_kit::{Context, HighlightStyle, SharedString, StyledText, px};
 
-use storage::workspace::search::SearchResult;
+use storage::workspace::search::{
+    SearchResult, SearchTextMatchScratch, SearchTextQuery, search_text_highlight_ranges,
+};
 
 use crate::CommandPaletteView;
 
@@ -48,10 +47,11 @@ pub(super) fn highlighted_exact_search_text(
     cx: &mut Context<CommandPaletteView>,
 ) -> StyledText {
     let text = search_text_without_markers(value, false);
-    let ranges: Vec<(std::ops::Range<usize>, HighlightStyle)> = exact_search_ranges(&text, query)
-        .into_iter()
-        .map(|range| (range, search_highlight_style(cx)))
-        .collect();
+    let ranges: Vec<(std::ops::Range<usize>, HighlightStyle)> =
+        search_preview_highlight_ranges(&text, query)
+            .into_iter()
+            .map(|range| (range, search_highlight_style(cx)))
+            .collect();
 
     StyledText::new(SharedString::from(text)).with_highlights(ranges)
 }
@@ -79,107 +79,237 @@ pub(super) fn search_preview_markdown_style() -> TextViewStyle {
 
 #[derive(Clone)]
 pub(super) struct SearchPreviewBlock {
-    pub(super) markdown: String,
+    pub(super) markdown: SharedString,
+    source_range: std::ops::Range<usize>,
+    marker_match: bool,
     pub(super) is_match: bool,
 }
 
-pub(super) fn search_preview_blocks(value: &str, query: &str) -> Vec<SearchPreviewBlock> {
-    let raw_blocks = split_search_preview_blocks(value);
-    let terms = search_query_terms(query);
-    let mut blocks = Vec::with_capacity(raw_blocks.len());
-    let mut best: Option<(bool, usize, usize)> = None;
+#[derive(Clone, Default)]
+pub(super) struct SearchPreviewModel {
+    pub(super) blocks: Vec<SearchPreviewBlock>,
+    pub(super) match_block_index: Option<usize>,
+}
 
-    for raw in raw_blocks {
-        let marker_match = has_search_marker_match(raw);
-        let markdown = search_preview_markdown(raw);
-        if markdown.is_empty() {
-            continue;
+#[derive(Default)]
+pub(crate) struct SearchPreviewCache {
+    source: Option<String>,
+    query: String,
+    match_range: Option<(usize, usize)>,
+    preview_source_offset: Option<usize>,
+    allow_unmarked_fallback: bool,
+    model: SearchPreviewModel,
+}
+
+impl SearchPreviewCache {
+    #[cfg(test)]
+    pub(super) fn update(&mut self, source: &str, query: &str) -> bool {
+        self.update_with_match(source, query, None, None, true)
+    }
+
+    pub(super) fn update_result(&mut self, result: &SearchResult, query: &str) -> bool {
+        self.update_with_match(
+            search_result_preview_source(result),
+            query,
+            result.match_range,
+            result.preview_source_offset,
+            false,
+        )
+    }
+
+    fn update_with_match(
+        &mut self,
+        source: &str,
+        query: &str,
+        match_range: Option<(usize, usize)>,
+        preview_source_offset: Option<usize>,
+        allow_unmarked_fallback: bool,
+    ) -> bool {
+        let source_changed = self.source.as_deref() != Some(source);
+        let match_changed = self.match_range != match_range
+            || self.preview_source_offset != preview_source_offset
+            || self.allow_unmarked_fallback != allow_unmarked_fallback;
+        if !source_changed && self.query == query && !match_changed {
+            return false;
         }
 
-        let block_index = blocks.len();
-        let overlap = block_term_overlap(&markdown, &terms);
+        if source_changed {
+            self.source = Some(source.to_string());
+            self.model = search_preview_model(
+                source,
+                query,
+                match_range,
+                preview_source_offset,
+                allow_unmarked_fallback,
+            );
+        } else {
+            self.model.match_block_index = select_search_preview_match(
+                &mut self.model.blocks,
+                source,
+                query,
+                match_range,
+                preview_source_offset,
+                allow_unmarked_fallback,
+            );
+        }
+        self.query = query.to_string();
+        self.match_range = match_range;
+        self.preview_source_offset = preview_source_offset;
+        self.allow_unmarked_fallback = allow_unmarked_fallback;
+        true
+    }
+
+    pub(super) fn clear(&mut self) -> bool {
+        if self.source.take().is_none() && self.query.is_empty() {
+            return false;
+        }
+
+        self.query.clear();
+        self.match_range = None;
+        self.preview_source_offset = None;
+        self.allow_unmarked_fallback = false;
+        self.model = SearchPreviewModel::default();
+        true
+    }
+
+    pub(super) fn model(&self) -> &SearchPreviewModel {
+        &self.model
+    }
+
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
+    #[cfg(test)]
+    pub(super) fn match_markdown(&self) -> Option<&str> {
+        self.model
+            .match_block_index
+            .and_then(|index| self.model.blocks.get(index))
+            .map(|block| block.markdown.as_ref())
+    }
+
+    pub(super) fn match_markdown_shared(&self) -> Option<SharedString> {
+        self.model
+            .match_block_index
+            .and_then(|index| self.model.blocks.get(index))
+            .map(|block| block.markdown.clone())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn search_preview_blocks(value: &str, query: &str) -> Vec<SearchPreviewBlock> {
+    let mut blocks = search_preview_blocks_from_source(value);
+    select_search_preview_match(&mut blocks, value, query, None, None, true);
+    blocks
+}
+
+fn search_preview_model(
+    value: &str,
+    query: &str,
+    match_range: Option<(usize, usize)>,
+    preview_source_offset: Option<usize>,
+    allow_unmarked_fallback: bool,
+) -> SearchPreviewModel {
+    let mut blocks = search_preview_blocks_from_source(value);
+    let match_block_index = select_search_preview_match(
+        &mut blocks,
+        value,
+        query,
+        match_range,
+        preview_source_offset,
+        allow_unmarked_fallback,
+    );
+
+    SearchPreviewModel {
+        blocks,
+        match_block_index,
+    }
+}
+
+fn search_preview_blocks_from_source(value: &str) -> Vec<SearchPreviewBlock> {
+    split_search_preview_blocks(value)
+        .into_iter()
+        .filter_map(|(source_range, raw)| {
+            let markdown = search_preview_markdown(raw);
+            (!markdown.is_empty()).then(|| SearchPreviewBlock {
+                marker_match: has_search_marker_match(raw),
+                markdown: SharedString::from(markdown),
+                source_range,
+                is_match: false,
+            })
+        })
+        .collect()
+}
+
+fn select_search_preview_match(
+    blocks: &mut [SearchPreviewBlock],
+    source: &str,
+    query: &str,
+    match_range: Option<(usize, usize)>,
+    preview_source_offset: Option<usize>,
+    allow_unmarked_fallback: bool,
+) -> Option<usize> {
+    for block in blocks.iter_mut() {
+        block.is_match = false;
+    }
+
+    if let Some((match_start, match_end)) = match_range {
+        let preview_source_offset = preview_source_offset?;
+        let source_start = match_start.checked_sub(preview_source_offset)?;
+        let source_end = match_end.checked_sub(preview_source_offset)?;
+        if source_start >= source_end {
+            return None;
+        }
+        let raw_start = preview_byte_offset(source, source_start)?;
+        let raw_end = preview_byte_offset(source, source_end)?;
+        if raw_start >= raw_end {
+            return None;
+        }
+
+        let selected = blocks.iter_mut().position(|block| {
+            block.source_range.start <= raw_start && raw_start < block.source_range.end
+        });
+        if let Some(index) = selected
+            && let Some(block) = blocks.get_mut(index)
+        {
+            block.is_match = true;
+        }
+        return selected;
+    }
+
+    if !allow_unmarked_fallback && !blocks.iter().any(|block| block.marker_match) {
+        return None;
+    }
+
+    let query = SearchTextQuery::new(query);
+    let mut scratch = SearchTextMatchScratch::default();
+
+    let mut best: Option<(bool, usize, usize)> = None;
+
+    for (block_index, block) in blocks.iter_mut().enumerate() {
+        let overlap = query.match_score_with_scratch(block.markdown.as_ref(), &mut scratch);
         let is_better = match best {
-            None => marker_match || overlap > 0,
+            None => block.marker_match || overlap > 0,
             Some((best_marked, best_overlap, _)) => {
-                (marker_match, overlap) > (best_marked, best_overlap)
+                (block.marker_match, overlap) > (best_marked, best_overlap)
             }
         };
         if is_better {
-            best = Some((marker_match, overlap, block_index));
+            best = Some((block.marker_match, overlap, block_index));
         }
-        blocks.push(SearchPreviewBlock {
-            markdown,
-            is_match: false,
-        });
     }
 
-    if let Some((_, _, index)) = best
+    let match_block_index = best.map(|(_, _, index)| index);
+    if let Some(index) = match_block_index
         && let Some(block) = blocks.get_mut(index)
     {
         block.is_match = true;
     }
 
-    blocks
+    match_block_index
 }
 
-fn search_query_terms(query: &str) -> Vec<String> {
-    let raw = query
-        .split_whitespace()
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>();
-    if raw.len() <= 1 {
-        return raw.into_iter().map(|word| word.to_lowercase()).collect();
-    }
-    let mut terms = raw
-        .iter()
-        .filter(|word| word.chars().count() > 1)
-        .map(|word| word.to_lowercase())
-        .collect::<Vec<_>>();
-    if terms.is_empty() {
-        terms = raw.into_iter().map(|word| word.to_lowercase()).collect();
-    }
-    terms
-}
-
-fn block_term_overlap(markdown: &str, terms: &[String]) -> usize {
-    terms
-        .iter()
-        .filter(|term| block_contains_term(markdown, term))
-        .count()
-}
-
-fn block_contains_term(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return false;
-    }
-    if needle_lower.is_ascii() {
-        return contains_ascii_case_insensitive(haystack, needle_lower.as_bytes());
-    }
-    haystack.to_lowercase().contains(needle_lower)
-}
-
-fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
-    let haystack = haystack.as_bytes();
-    if needle_lower.len() > haystack.len() {
-        return false;
-    }
-
-    let first = needle_lower[0];
-    let last_start = haystack.len() - needle_lower.len();
-    let mut start = 0;
-    while start <= last_start {
-        if haystack[start].to_ascii_lowercase() == first
-            && haystack[start..start + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
-        {
-            return true;
-        }
-        start += 1;
-    }
-
-    false
-}
-
-fn split_search_preview_blocks(value: &str) -> Vec<&str> {
+fn split_search_preview_blocks(value: &str) -> Vec<(std::ops::Range<usize>, &str)> {
     let mut blocks = Vec::new();
     let mut block_start = None;
     let mut block_end = 0;
@@ -195,11 +325,10 @@ fn split_search_preview_blocks(value: &str) -> Vec<&str> {
         }
 
         if line.trim().is_empty() && !in_fence {
-            if let Some(start) = block_start.take() {
-                let block = value[start..block_end].trim();
-                if !block.is_empty() {
-                    blocks.push(block);
-                }
+            if let Some(start) = block_start.take()
+                && let Some(block) = trimmed_search_preview_block(value, start, block_end)
+            {
+                blocks.push(block);
             }
         } else {
             let line_start = offset;
@@ -210,14 +339,49 @@ fn split_search_preview_blocks(value: &str) -> Vec<&str> {
         offset += raw_line.len();
     }
 
-    if let Some(start) = block_start {
-        let block = value[start..block_end].trim();
-        if !block.is_empty() {
-            blocks.push(block);
-        }
+    if let Some(start) = block_start
+        && let Some(block) = trimmed_search_preview_block(value, start, block_end)
+    {
+        blocks.push(block);
     }
 
     blocks
+}
+
+fn trimmed_search_preview_block(
+    value: &str,
+    start: usize,
+    end: usize,
+) -> Option<(std::ops::Range<usize>, &str)> {
+    let block = value.get(start..end)?;
+    let trimmed_start = block.len() - block.trim_start().len();
+    let trimmed_end = block.trim_end().len();
+    if trimmed_start >= trimmed_end {
+        return None;
+    }
+
+    let range = start + trimmed_start..start + trimmed_end;
+    Some((range.clone(), value.get(range)?))
+}
+
+fn preview_byte_offset(marked_preview: &str, source_byte_offset: usize) -> Option<usize> {
+    let mut source_offset = 0;
+
+    for (preview_offset, ch) in marked_preview.char_indices() {
+        if matches!(ch, '\u{1}' | '\u{2}') {
+            continue;
+        }
+        if source_offset == source_byte_offset {
+            return Some(preview_offset);
+        }
+
+        source_offset += ch.len_utf8();
+        if source_offset > source_byte_offset {
+            return None;
+        }
+    }
+
+    (source_offset == source_byte_offset).then_some(marked_preview.len())
 }
 
 fn search_preview_markdown(value: &str) -> String {
@@ -254,212 +418,11 @@ fn has_search_marker_match(value: &str) -> bool {
     marker_has_text == Some(true)
 }
 
-fn exact_search_ranges(haystack: &str, query: &str) -> Vec<std::ops::Range<usize>> {
-    if let Some(needle) = normalized_search_phrase(query)
-        && !needle.is_empty()
-        && haystack.is_ascii()
-        && needle.is_ascii()
-    {
-        let mut haystack_lower = haystack.to_string();
-        haystack_lower.make_ascii_lowercase();
-
-        let mut needle_lower = needle;
-        needle_lower.make_ascii_lowercase();
-
-        let mut ranges = Vec::new();
-        let mut search_start = 0;
-        while let Some(offset) = haystack_lower[search_start..].find(&needle_lower) {
-            let start = search_start + offset;
-            let end = start + needle_lower.len();
-            ranges.push(start..end);
-            search_start = end;
-        }
-        if !ranges.is_empty() {
-            return ranges;
-        }
-    }
-
-    longest_term_run_ranges(haystack, &search_query_terms(query))
-}
-
-fn longest_term_run_ranges(haystack: &str, query_terms: &[String]) -> Vec<std::ops::Range<usize>> {
-    if query_terms.len() < 2 {
-        return Vec::new();
-    }
-
-    let words = haystack_word_spans(haystack);
-    if words.is_empty() {
-        return Vec::new();
-    }
-
-    let mut best_len = 1;
-    let mut spans = Vec::new();
-    for run_start in 0..query_terms.len() {
-        for run_end in run_start + 2..=query_terms.len() {
-            let run = &query_terms[run_start..run_end];
-            let mut matched = false;
-            for window in words.windows(run.len()) {
-                if window
-                    .iter()
-                    .zip(run)
-                    .all(|((word, _, _), term)| word == term)
-                {
-                    let start = window.first().map(|(_, start, _)| *start).unwrap_or(0);
-                    let end = window.last().map(|(_, _, end)| *end).unwrap_or(0);
-                    if run.len() > best_len {
-                        best_len = run.len();
-                        spans.clear();
-                        spans.push(start..end);
-                    } else if run.len() == best_len {
-                        spans.push(start..end);
-                    }
-                    matched = true;
-                }
-            }
-            if !matched {
-                break;
-            }
-        }
-    }
-
-    spans.sort_by_key(|range| (range.start, range.end));
-    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(spans.len());
-    for span in spans {
-        if let Some(last) = merged.last_mut()
-            && span.start <= last.end
-        {
-            last.end = last.end.max(span.end);
-            continue;
-        }
-        merged.push(span);
-    }
-    merged
-}
-
-fn haystack_word_spans(haystack: &str) -> Vec<(String, usize, usize)> {
-    let mut words = Vec::new();
-    let mut word_start = None;
-    for (index, ch) in haystack.char_indices().chain([(haystack.len(), '\0')]) {
-        if ch.is_alphanumeric() || ch == '_' {
-            if word_start.is_none() {
-                word_start = Some(index);
-            }
-        } else if let Some(start) = word_start.take() {
-            words.push((haystack[start..index].to_lowercase(), start, index));
-        }
-    }
-    words
-}
-
-pub(super) fn render_highlighted_preview_line(
-    line: &str,
+pub(super) fn search_preview_highlight_ranges(
+    haystack: &str,
     query: &str,
-    cx: &mut Context<CommandPaletteView>,
-) -> gpui_kit::AnyElement {
-    let theme = cx.theme().clone();
-    let trimmed = line.trim_start();
-
-    if let Some((level, text)) = markdown_heading(trimmed) {
-        return div()
-            .w_full()
-            .min_w_0()
-            .whitespace_normal()
-            .text_size(search_preview_heading_size(level))
-            .font_weight(gpui_kit::FontWeight::BOLD)
-            .line_height(relative(1.28))
-            .child(highlighted_preview_text(text, query, cx))
-            .into_any_element();
-    }
-
-    if let Some(text) = markdown_list_item(trimmed) {
-        return h_flex()
-            .w_full()
-            .min_w_0()
-            .items_start()
-            .gap_2()
-            .child(
-                div()
-                    .pt(px(2.))
-                    .text_color(theme.muted_foreground)
-                    .child("•"),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .line_height(relative(1.5))
-                    .child(highlighted_preview_text(text, query, cx)),
-            )
-            .into_any_element();
-    }
-
-    if let Some((marker, text)) = markdown_ordered_list_item(trimmed) {
-        return h_flex()
-            .w_full()
-            .min_w_0()
-            .items_start()
-            .gap_2()
-            .child(
-                div()
-                    .pt(px(1.))
-                    .text_color(theme.muted_foreground)
-                    .child(marker),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .line_height(relative(1.5))
-                    .child(highlighted_preview_text(text, query, cx)),
-            )
-            .into_any_element();
-    }
-
-    if let Some(text) = trimmed.strip_prefix('>') {
-        return div()
-            .w_full()
-            .min_w_0()
-            .whitespace_normal()
-            .border_l_2()
-            .border_color(theme.border)
-            .pl_3()
-            .text_color(theme.muted_foreground)
-            .line_height(relative(1.5))
-            .child(highlighted_preview_text(text.trim_start(), query, cx))
-            .into_any_element();
-    }
-
-    div()
-        .w_full()
-        .min_w_0()
-        .whitespace_normal()
-        .line_height(relative(1.5))
-        .child(highlighted_preview_text(trimmed, query, cx))
-        .into_any_element()
-}
-
-fn highlighted_preview_text(
-    value: &str,
-    query: &str,
-    cx: &mut Context<CommandPaletteView>,
-) -> StyledText {
-    let text = clean_inline_markdown(value);
-    let ranges: Vec<(std::ops::Range<usize>, HighlightStyle)> = exact_search_ranges(&text, query)
-        .into_iter()
-        .map(|range| {
-            (
-                range,
-                HighlightStyle {
-                    color: Some(cx.theme().primary),
-                    font_weight: Some(gpui_kit::FontWeight::SEMIBOLD),
-                    background_color: Some(cx.theme().primary.opacity(0.12)),
-                    ..Default::default()
-                },
-            )
-        })
-        .collect();
-
-    StyledText::new(SharedString::from(text)).with_highlights(ranges)
+) -> Vec<std::ops::Range<usize>> {
+    search_text_highlight_ranges(haystack, query)
 }
 
 fn markdown_heading(line: &str) -> Option<(usize, &str)> {
@@ -469,45 +432,6 @@ fn markdown_heading(line: &str) -> Option<(usize, &str)> {
     } else {
         None
     }
-}
-
-fn markdown_list_item(line: &str) -> Option<&str> {
-    line.strip_prefix("- ")
-        .or_else(|| line.strip_prefix("* "))
-        .or_else(|| line.strip_prefix("+ "))
-        .map(str::trim)
-}
-
-fn markdown_ordered_list_item(line: &str) -> Option<(String, &str)> {
-    let marker_end = line
-        .char_indices()
-        .take_while(|(_, ch)| ch.is_ascii_digit())
-        .last()
-        .map(|(index, ch)| index + ch.len_utf8())?;
-
-    let marker = line.get(..marker_end)?;
-    let rest = line.get(marker_end..)?;
-    let text = rest
-        .strip_prefix(". ")
-        .or_else(|| rest.strip_prefix(") "))?;
-
-    Some((format!("{marker}."), text.trim()))
-}
-
-fn search_preview_heading_size(level: usize) -> gpui_kit::Pixels {
-    match level {
-        1 => px(20.),
-        2 => px(17.),
-        3 => px(15.),
-        _ => px(14.),
-    }
-}
-
-fn clean_inline_markdown(value: &str) -> String {
-    value
-        .replace("**", "")
-        .replace("__", "")
-        .replace(['`', '[', ']'], "")
 }
 
 fn search_text_without_markers(value: &str, preserve_newlines: bool) -> String {
@@ -525,19 +449,6 @@ fn search_text_without_markers(value: &str, preserve_newlines: bool) -> String {
     text
 }
 
-fn normalized_search_phrase(query: &str) -> Option<String> {
-    let mut words = query.split_whitespace();
-    let first = words.next()?;
-    let mut phrase = String::with_capacity(query.len());
-    phrase.push_str(first);
-    for word in words {
-        phrase.push(' ');
-        phrase.push_str(word);
-    }
-
-    Some(phrase)
-}
-
 pub(super) fn search_result_preview_source(result: &SearchResult) -> &str {
     if result.preview.trim().is_empty() {
         search_result_snippet_source(result)
@@ -548,7 +459,7 @@ pub(super) fn search_result_preview_source(result: &SearchResult) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_search_ranges, search_preview_blocks};
+    use super::{SearchPreviewCache, search_preview_blocks, search_preview_highlight_ranges};
     use std::{hint::black_box, time::Instant};
     use test_support as test_alloc;
 
@@ -557,7 +468,7 @@ mod tests {
 
         assert_eq!(blocks.len(), expected.len());
         for (block, (markdown, is_match)) in blocks.iter().zip(expected) {
-            assert_eq!(block.markdown, *markdown);
+            assert_eq!(block.markdown.as_ref(), *markdown);
             assert_eq!(block.is_match, *is_match, "block: {markdown}");
         }
     }
@@ -724,14 +635,219 @@ mod tests {
 
     #[test]
     fn multi_word_highlight_falls_back_to_longest_term_run() {
-        let ranges = exact_search_ranges(
+        let ranges = search_preview_highlight_ranges(
             "Why the first root fix was still not enough",
             "the root fix was",
         );
         assert_eq!(ranges, vec![14..26]);
 
-        let single = exact_search_ranges("root and Root", "root");
+        let single = search_preview_highlight_ranges("root and Root", "root");
         assert_eq!(single, vec![0..4, 9..13]);
+
+        let unicode_run = search_preview_highlight_ranges("ſtart οσ elsewhere", "start ΟΣ missing");
+        assert_eq!(unicode_run, vec![0..11]);
+        assert_eq!(&"ſtart οσ elsewhere"[unicode_run[0].clone()], "ſtart οσ");
+
+        let decomposed = "first cafe\u{301}";
+        let decomposed_run = search_preview_highlight_ranges(decomposed, "first café missing");
+        assert_eq!(decomposed_run, vec![0..decomposed.len()]);
+        assert_eq!(&decomposed[decomposed_run[0].clone()], decomposed);
+    }
+
+    #[test]
+    fn formatted_query_highlights_all_rendered_phrase_tokens() {
+        let rendered = "2. Add missing #[derive(Debug)] (and PartialEq, Eq where appropriate)";
+        let query = "and `PartialEq, Eq` where appropriate";
+        let ranges = search_preview_highlight_ranges(rendered, query);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(
+            &rendered[ranges[0].clone()],
+            "and PartialEq, Eq where appropriate"
+        );
+    }
+
+    #[test]
+    fn single_unicode_query_highlights_case_insensitively_with_utf8_offsets() {
+        let text = "İstanbul, café, and 東京";
+
+        let ranges = search_preview_highlight_ranges(text, "CAFÉ");
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&text[ranges[0].clone()], "café");
+
+        let city = search_preview_highlight_ranges(text, "İSTANBUL");
+        assert_eq!(city.len(), 1);
+        assert_eq!(&text[city[0].clone()], "İstanbul");
+
+        let ascii_in_unicode_text = search_preview_highlight_ranges(text, "AND");
+        assert_eq!(ascii_in_unicode_text.len(), 1);
+        assert_eq!(&text[ascii_in_unicode_text[0].clone()], "and");
+
+        let dotted_city = "İstanbul";
+        let ascii_query = search_preview_highlight_ranges(dotted_city, "istanbul");
+        assert_eq!(ascii_query.len(), 1);
+        assert_eq!(&dotted_city[ascii_query[0].clone()], "İstanbul");
+
+        let unicode_query = search_preview_highlight_ranges("istanbul", "İstanbul");
+        assert_eq!(unicode_query, vec![0..8]);
+
+        let decomposed = "cafe\u{301}";
+        let decomposed_ranges = search_preview_highlight_ranges(decomposed, "café");
+        assert_eq!(decomposed_ranges, vec![0..decomposed.len()]);
+        assert_eq!(&decomposed[decomposed_ranges[0].clone()], decomposed);
+
+        assert!(search_preview_highlight_ranges("й", "и").is_empty());
+        assert_eq!(search_preview_highlight_ranges("й", "й"), vec![0..2]);
+
+        assert_eq!(search_preview_highlight_ranges("ſ", "S"), vec![0..2]);
+        assert_eq!(search_preview_highlight_ranges("µ", "Μ"), vec![0..2]);
+
+        let mut preview = SearchPreviewCache::default();
+        assert!(preview.update("## ſ and µ", "S"));
+        assert_eq!(preview.model.match_block_index, Some(0));
+
+        let sigma_forms = "ος ΟΣ οσ";
+        let sigma_ranges = search_preview_highlight_ranges(sigma_forms, "ΟΣ");
+        assert_eq!(sigma_ranges, vec![0..4, 5..9, 10..14]);
+        assert_eq!(
+            sigma_ranges
+                .iter()
+                .map(|range| &sigma_forms[range.clone()])
+                .collect::<Vec<_>>(),
+            vec!["ος", "ΟΣ", "οσ"]
+        );
+    }
+
+    #[test]
+    fn preview_cache_reuses_the_model_until_source_or_query_changes() {
+        let source = "Earlier block.\n\nMatched second block.";
+        let mut cache = SearchPreviewCache::default();
+
+        assert!(cache.update(source, "second"));
+        let model = cache.model();
+        assert_eq!(model.match_block_index, Some(1));
+        let block_count = model.blocks.len();
+        let cached_source_ptr = cache.source.as_ref().map(|source| source.as_ptr());
+
+        let measurement = test_alloc::start_measurement();
+        for _ in 0..100 {
+            assert!(!cache.update(source, "second"));
+            std::hint::black_box(cache.model());
+        }
+        let allocation = measurement.finish();
+
+        assert_eq!(cache.model().blocks.len(), block_count);
+        assert_eq!(allocation.allocated_bytes, 0);
+        assert!(cache.update(source, "earlier"));
+        assert_eq!(
+            cache.source.as_ref().map(|source| source.as_ptr()),
+            cached_source_ptr
+        );
+        assert_eq!(cache.model().match_block_index, Some(0));
+        assert!(cache.update("Changed source.", "earlier"));
+    }
+
+    #[test]
+    fn query_change_reuses_shared_blocks_without_copying_the_preview() {
+        const BLOCKS: usize = 512;
+
+        let mut source = String::with_capacity(800 * 1024);
+        for block_index in 0..BLOCKS {
+            if block_index > 0 {
+                source.push_str("\n\n");
+            }
+            source.push_str("## Project notes\n");
+            source.push_str(
+                &"Planning details, implementation notes, and follow-up context for the team.\n"
+                    .repeat(10),
+            );
+        }
+        let mut cache = SearchPreviewCache::default();
+        assert!(cache.update(&source, "planning"));
+        let first_block_ptr = cache.model.blocks[0].markdown.as_ptr();
+
+        let measurement = test_alloc::start_measurement();
+        assert!(cache.update(&source, "implementation"));
+        let allocation = measurement.finish();
+
+        assert_eq!(cache.model.blocks[0].markdown.as_ptr(), first_block_ptr);
+        assert!(allocation.allocated_bytes < 4 * 1024);
+    }
+
+    #[test]
+    fn unicode_rescoring_uses_bounded_scratch_for_many_blocks() {
+        const BLOCKS: usize = 512;
+
+        let source = (0..BLOCKS)
+            .map(|_| "## İstanbul café notes\nTeam context stays here. ".repeat(12))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let mut cache = SearchPreviewCache::default();
+        assert!(cache.update(&source, "İstanbul"));
+        let first_block_ptr = cache.model.blocks[0].markdown.as_ptr();
+
+        let measurement = test_alloc::start_measurement();
+        assert!(cache.update(&source, "CAFÉ"));
+        let allocation = measurement.finish();
+
+        assert_eq!(cache.model.blocks[0].markdown.as_ptr(), first_block_ptr);
+        assert_eq!(cache.model.match_block_index, Some(0));
+        assert!(
+            allocation.allocated_bytes < 4 * 1024,
+            "query rescoring should allocate bounded matcher scratch, not another folded copy of each block ({} bytes for {} source bytes)",
+            allocation.allocated_bytes,
+            source.len()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn unicode_highlights_index_rendered_markdown_text(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+
+        let state = cx.update(|cx| {
+            cx.new(|cx| {
+                gpui_kit::base::TextViewState::markdown("### **Naïve café** and `東京`", cx)
+            })
+        });
+        cx.run_until_parked();
+
+        state.read_with(cx, |state, _| {
+            let rendered = state.rendered_text();
+            let ranges = search_preview_highlight_ranges(rendered.as_str(), "CAFÉ");
+
+            assert_eq!(ranges.len(), 1);
+            assert_eq!(&rendered.as_str()[ranges[0].clone()], "café");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn fixture_heading_highlights_formatted_query_after_gpui_markdown_parse(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+
+        let markdown = test_support::fixtures::REFACTOR;
+        let state =
+            cx.update(|cx| cx.new(|cx| gpui_kit::base::TextViewState::markdown(markdown, cx)));
+        cx.run_until_parked();
+
+        state.read_with(cx, |state, _| {
+            let rendered = state.rendered_text();
+            let heading = "2. Add missing #[derive(Debug)] (and PartialEq, Eq where appropriate)";
+            let start = rendered
+                .as_str()
+                .find(heading)
+                .expect("fixture heading should survive the GPUI Markdown parse");
+            let line = &rendered.as_str()[start..start + heading.len()];
+            assert!(line.contains("PartialEq, Eq"));
+
+            let ranges =
+                search_preview_highlight_ranges(line, "AND `PARTIALEQ, EQ` WHERE APPROPRIATE");
+            assert_eq!(ranges.len(), 1);
+            assert_eq!(
+                &line[ranges[0].clone()],
+                "and PartialEq, Eq where appropriate"
+            );
+        });
     }
 
     #[tokio::test]
@@ -786,9 +902,224 @@ mod tests {
             .lines()
             .find(|line| line.contains("root fix"))
             .expect("selected block should contain the term run");
-        let ranges = exact_search_ranges(line, "the root fix was");
+        let ranges = search_preview_highlight_ranges(line, "the root fix was");
         assert_eq!(ranges.len(), 1);
         assert_eq!(&line[ranges[0].clone()], "root fix was");
+    }
+
+    #[tokio::test]
+    async fn search_preview_follows_the_storage_match_range_across_utf8_crlf_excerpt() {
+        use entity::note;
+        use migration::{Migrator, MigratorTrait};
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, Database};
+
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("search alignment test database should connect");
+        Migrator::up(&db, None)
+            .await
+            .expect("search alignment test database should migrate");
+
+        let body = format!(
+            "Başlangıç 東京 🧭\r\n\r\n{}\r\n\r\n## What a great start to be here; the references use the shortest unique breadcrumb.\r\n\r\n{}## What the selected section covers\r\n\r\nUse /board at the start of a line. The matching details follow.",
+            "preface context ".repeat(21),
+            "background context ".repeat(55),
+        );
+        note::ActiveModel {
+            title: Set("Readable Board References Showcase".to_string()),
+            project_id: Set(None),
+            file_path: Set(None),
+            file_managed_by_app: Set(false),
+            cached_content: Set(body.clone()),
+            file_missing_since: Set(None),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("search alignment test note should insert");
+        storage::workspace::search::rebuild_search_index(&db)
+            .await
+            .expect("search alignment test index should build");
+
+        let result = storage::workspace::search::search_workspace(&db, "What the", 10)
+            .await
+            .expect("search alignment test query should run")
+            .into_iter()
+            .next()
+            .expect("the note should match the query");
+        let match_start = body
+            .rfind("What the selected section")
+            .expect("the selected co-occurrence should be in the body");
+        assert_eq!(
+            result.match_range,
+            Some((match_start, match_start + "What the".len()))
+        );
+        let preview_source_offset = result
+            .preview_source_offset
+            .expect("body matches should include the preview's source byte offset");
+        assert!(preview_source_offset > "Başlangıç 東京 🧭".len());
+        assert!(body.is_char_boundary(preview_source_offset));
+
+        let heuristic_blocks = search_preview_blocks(&result.preview, "What the");
+        let heuristic_match = heuristic_blocks
+            .iter()
+            .find(|block| block.is_match)
+            .expect("the fallback preview matcher should find a matching block");
+        assert!(heuristic_match.marker_match);
+        assert!(
+            heuristic_match
+                .markdown
+                .contains("What the selected section")
+        );
+
+        let mut cache = SearchPreviewCache::default();
+        assert!(cache.update_result(&result, "What the"));
+        let selected = cache
+            .match_markdown()
+            .expect("the preview should select the block at the storage match range");
+        assert!(selected.contains("What the selected section"));
+        assert!(!selected.contains("What a great start"));
+
+        let phrase = "What a great start to be here";
+        let phrase_result = storage::workspace::search::search_workspace(&db, phrase, 10)
+            .await
+            .expect("exact phrase search should run")
+            .into_iter()
+            .next()
+            .expect("the note should contain the exact phrase");
+        let phrase_start = body.find(phrase).expect("phrase should be in the body");
+        assert_eq!(
+            phrase_result.match_range,
+            Some((phrase_start, phrase_start + phrase.len())),
+            "the later word 'start' must not displace the exact phrase"
+        );
+
+        assert!(cache.update_result(&phrase_result, phrase));
+        let selected = cache
+            .match_markdown()
+            .expect("the exact phrase should select a preview block");
+        let ranges = search_preview_highlight_ranges(selected, phrase);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(
+            selected[ranges[0].clone()].to_lowercase(),
+            phrase.to_lowercase()
+        );
+    }
+
+    #[tokio::test]
+    async fn title_only_search_does_not_highlight_substrings_in_the_body_preview() {
+        use entity::note;
+        use migration::{Migrator, MigratorTrait};
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, Database};
+
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("title-only search test database should connect");
+        Migrator::up(&db, None)
+            .await
+            .expect("title-only search test database should migrate");
+        note::ActiveModel {
+            title: Set("What the".to_string()),
+            project_id: Set(None),
+            file_path: Set(None),
+            file_managed_by_app: Set(false),
+            cached_content: Set("somewhat together".to_string()),
+            file_missing_since: Set(None),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("title-only search note should insert");
+        storage::workspace::search::rebuild_search_index(&db)
+            .await
+            .expect("title-only search index should build");
+
+        let result = storage::workspace::search::search_workspace(&db, "what the", 10)
+            .await
+            .expect("title-only search should run")
+            .into_iter()
+            .next()
+            .expect("title should match the query");
+        assert_eq!(result.match_range, None);
+        let mut cache = SearchPreviewCache::default();
+        assert!(cache.update_result(&result, "what the"));
+        assert!(
+            cache.match_markdown().is_none(),
+            "body substrings that did not match FTS must not appear as a selected result"
+        );
+    }
+
+    #[test]
+    fn non_note_result_without_a_source_range_selects_its_marked_body_block() {
+        use storage::workspace::search::{SearchResult, SearchResultKind};
+
+        let result = SearchResult {
+            kind: SearchResultKind::Board,
+            item_id: 1,
+            open_id: 1,
+            project_id: None,
+            match_range: None,
+            preview_source_offset: None,
+            title: "Board".to_string(),
+            parent_title: None,
+            highlighted_title: "Board".to_string(),
+            snippet: "\u{1}needle\u{2}".to_string(),
+            preview: "Unrelated block\n\nThe \u{1}needle\u{2} belongs here".to_string(),
+        };
+        let mut cache = SearchPreviewCache::default();
+        assert!(cache.update_result(&result, "needle"));
+        assert_eq!(cache.match_markdown(), Some("The needle belongs here"));
+    }
+
+    #[test]
+    fn unavailable_storage_range_does_not_select_a_different_preview_block() {
+        let source = "## \u{1}what\u{2} the first block matches\n\n## \u{1}what\u{2} the second block matches";
+        let mut cache = SearchPreviewCache::default();
+
+        assert!(cache.update_with_match(source, "what the", Some((3, 100)), Some(0), false));
+
+        assert_eq!(cache.model.match_block_index, None);
+        assert!(cache.model.blocks.iter().all(|block| !block.is_match));
+    }
+
+    #[test]
+    fn changing_the_result_range_rescores_an_unchanged_preview() {
+        let source = "## What the first result says\n\n## What the second result says";
+        let first_start = source.find("What").expect("first match should exist");
+        let second_start = source.rfind("What").expect("second match should exist");
+        let mut cache = SearchPreviewCache::default();
+
+        assert!(cache.update_with_match(
+            source,
+            "What",
+            Some((first_start, first_start + 4)),
+            Some(0),
+            false,
+        ));
+        assert_eq!(cache.model.match_block_index, Some(0));
+
+        assert!(cache.update_with_match(
+            source,
+            "What",
+            Some((second_start, second_start + 4)),
+            Some(0),
+            false,
+        ));
+        assert_eq!(cache.model.match_block_index, Some(1));
+    }
+
+    #[test]
+    fn preview_byte_offsets_ignore_a_clipped_fts_marker() {
+        let excerpt_starting_inside_a_marked_word = "efix\u{2} context";
+
+        assert_eq!(
+            super::preview_byte_offset(excerpt_starting_inside_a_marked_word, 4),
+            Some(5)
+        );
     }
 
     #[test]
@@ -823,7 +1154,10 @@ mod tests {
         assert_eq!(blocks.len(), BLOCKS);
         assert!(blocks[BLOCKS - 2].is_match);
         assert_eq!(blocks.iter().filter(|block| block.is_match).count(), 1);
-        let allocation_budget = preview.len() * 11 / 10;
+        // The initial model owns sanitized GPUI SharedStrings. Converting the temporary
+        // cleaned Strings currently costs about 2.07× input allocation here; query-only
+        // updates have a separate <4 KiB allocation guard above.
+        let allocation_budget = preview.len() * 22 / 10;
         assert!(
             allocation.allocated_bytes < allocation_budget,
             "allocated_bytes={} input_bytes={}",

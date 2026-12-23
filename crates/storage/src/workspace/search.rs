@@ -1,22 +1,20 @@
 use std::collections::{HashMap, HashSet};
 
-use entity::{
-    board, board::Entity as Board, card, card::Entity as Card, entry, entry::Entity as Entry, note,
-    note::Entity as Note, project, project::Entity as Project,
-};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, QueryFilter,
-    QuerySelect, Statement, Value,
-    sea_query::{Query, SelectStatement},
+    ConnectionTrait, DbBackend, DbErr, SqliteTransactionMode, Statement, TransactionOptions,
+    TransactionTrait, Value,
+};
+
+mod text_match;
+pub use text_match::{
+    SearchTextMatchScratch, SearchTextQuery, fold_search_text, search_text_highlight_ranges,
 };
 
 const SEARCH_INSERT_BODY_BUDGET: usize = 1024 * 1024;
 const SEARCH_INSERT_DOCUMENT_LIMIT: usize = 100;
+const SEARCH_SOURCE_PAGE_LIMIT: usize = 128;
 const SEARCH_PREVIEW_CHARS: u32 = 5000;
 const SEARCH_PREVIEW_LOOKBACK: u32 = 1200;
-const SEARCH_PREVIEW_WINDOW: u32 = SEARCH_PREVIEW_CHARS + SEARCH_PREVIEW_LOOKBACK;
-const SEARCH_ANCHOR_BODY_LIMIT: u32 = 65536;
-const SEARCH_ANCHOR_DEPTH_LIMIT: u32 = 256;
 const SEARCH_PARENT_LOOKUP_BATCH_SIZE: usize = 900;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,41 +32,14 @@ pub struct SearchResult {
     pub open_id: u32,
     pub project_id: Option<u32>,
     pub match_range: Option<(usize, usize)>,
+    /// Zero-based UTF-8 byte offset where the `preview` excerpt starts in the raw indexed body.
+    /// This uses the same coordinate system as `match_range`, including CRLF bytes.
+    pub preview_source_offset: Option<usize>,
     pub title: String,
     pub parent_title: Option<String>,
     pub highlighted_title: String,
     pub snippet: String,
     pub preview: String,
-}
-
-fn active_project_ids_query() -> SelectStatement {
-    Query::select()
-        .column(project::Column::Id)
-        .from(Project)
-        .and_where(project::Column::DeletedAt.is_null())
-        .to_owned()
-}
-
-fn active_board_ids_query() -> SelectStatement {
-    Query::select()
-        .column(board::Column::Id)
-        .from(Board)
-        .and_where(board::Column::DeletedAt.is_null())
-        .cond_where(
-            Condition::any()
-                .add(board::Column::ProjectId.is_null())
-                .add(board::Column::ProjectId.in_subquery(active_project_ids_query())),
-        )
-        .to_owned()
-}
-
-fn active_card_ids_query() -> SelectStatement {
-    Query::select()
-        .column(card::Column::Id)
-        .from(Card)
-        .and_where(card::Column::DeletedAt.is_null())
-        .and_where(card::Column::BoardId.in_subquery(active_board_ids_query()))
-        .to_owned()
 }
 
 pub async fn rebuild_search_index(
@@ -77,106 +48,43 @@ pub async fn rebuild_search_index(
          + sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction>
      ),
 ) -> Result<(), DbErr> {
-    let notes = Note::find()
-        .filter(note::Column::DeletedAt.is_null())
-        .filter(
-            Condition::any()
-                .add(note::Column::ProjectId.is_null())
-                .add(note::Column::ProjectId.in_subquery(active_project_ids_query())),
-        )
-        .select_only()
-        .column(note::Column::Id)
-        .column(note::Column::ProjectId)
-        .column(note::Column::Title)
-        .column(note::Column::CachedContent)
-        .into_tuple::<(i64, Option<i64>, String, String)>()
-        .all(db)
-        .await?;
+    rebuild_search_index_with_freshness(db, true)
+        .await
+        .map(|_| ())
+}
 
-    let boards = Board::find()
-        .filter(board::Column::DeletedAt.is_null())
-        .filter(
-            Condition::any()
-                .add(board::Column::ProjectId.is_null())
-                .add(board::Column::ProjectId.in_subquery(active_project_ids_query())),
-        )
-        .select_only()
-        .column(board::Column::Id)
-        .column(board::Column::ProjectId)
-        .column(board::Column::Title)
-        .into_tuple::<(i64, Option<i64>, String)>()
-        .all(db)
-        .await?;
+/// Rebuilds the search index when a searchable workspace row has changed.
+/// Returns true when this call rebuilt the index.
+pub async fn ensure_search_index(
+    db: &(impl ConnectionTrait + TransactionTrait<Transaction = sea_orm::DatabaseTransaction>),
+) -> Result<bool, DbErr> {
+    rebuild_search_index_with_freshness(db, false).await
+}
 
-    let board_projects = boards
-        .iter()
-        .map(|(id, project_id, _)| (*id, *project_id))
-        .collect::<HashMap<_, _>>();
-
-    let cards = Card::find()
-        .filter(card::Column::DeletedAt.is_null())
-        .filter(card::Column::BoardId.in_subquery(active_board_ids_query()))
-        .select_only()
-        .column(card::Column::Id)
-        .column(card::Column::BoardId)
-        .column(card::Column::Title)
-        .column(card::Column::Position)
-        .into_tuple::<(i64, i64, String, i32)>()
-        .all(db)
-        .await?;
-
-    let card_boards = cards
-        .iter()
-        .map(|(id, board_id, _, _)| (*id, *board_id))
-        .collect::<HashMap<_, _>>();
-
-    let mut cards_by_board: HashMap<i64, Vec<CardSearchSource>> = HashMap::new();
-    for (index, (id, board_id, _, position)) in cards.iter().enumerate() {
-        cards_by_board
-            .entry(*board_id)
-            .or_default()
-            .push(CardSearchSource {
-                index,
-                id: *id,
-                position: *position,
-            });
+async fn rebuild_search_index_with_freshness(
+    db: &(impl ConnectionTrait + TransactionTrait<Transaction = sea_orm::DatabaseTransaction>),
+    force: bool,
+) -> Result<bool, DbErr> {
+    if !force {
+        let (source_revision, indexed_revision) = search_index_revisions(db).await?;
+        if source_revision == indexed_revision {
+            return Ok(false);
+        }
     }
 
-    for cards in cards_by_board.values_mut() {
-        cards.sort_by_key(|card| (card.position, card.id));
-    }
-
-    let entries = Entry::find()
-        .filter(entry::Column::DeletedAt.is_null())
-        .filter(entry::Column::CardId.in_subquery(active_card_ids_query()))
-        .select_only()
-        .column(entry::Column::Id)
-        .column(entry::Column::CardId)
-        .column(entry::Column::Title)
-        .column(entry::Column::Description)
-        .column(entry::Column::Position)
-        .into_tuple::<(i64, i64, String, String, i32)>()
-        .all(db)
+    let txn = db
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
         .await?;
 
-    let mut entries_by_card: HashMap<i64, Vec<EntrySearchSource>> = HashMap::new();
-    for (id, card_id, title, description, position) in entries {
-        entries_by_card
-            .entry(card_id)
-            .or_default()
-            .push(EntrySearchSource {
-                id,
-                title,
-                description,
-                position,
-            });
+    let (source_revision, indexed_revision) = search_index_revisions(&txn).await?;
+    if !force && source_revision == indexed_revision {
+        txn.commit().await?;
+        return Ok(false);
     }
 
-    for entries in entries_by_card.values_mut() {
-        entries.sort_by_key(|entry| (entry.position, entry.id));
-    }
-
-    let txn = db.begin().await?;
     txn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "DELETE FROM search_index",
@@ -184,83 +92,553 @@ pub async fn rebuild_search_index(
     ))
     .await?;
 
-    insert_search_documents(
-        &txn,
-        notes
-            .into_iter()
-            .map(|(id, project_id, title, content)| SearchDocument {
-                item_type: "note",
-                item_id: id,
-                parent_id: Some(id),
-                project_id,
-                title,
-                body: content,
-            }),
-    )
-    .await?;
+    rebuild_note_search_documents(&txn).await?;
+    rebuild_board_search_documents(&txn).await?;
+    rebuild_card_search_documents(&txn).await?;
+    rebuild_entry_search_documents(&txn).await?;
 
-    insert_search_documents(
-        &txn,
-        boards
-            .into_iter()
-            .map(|(id, project_id, title)| SearchDocument {
-                item_type: "board",
-                item_id: id,
-                parent_id: Some(id),
-                project_id,
-                title,
-                body: search_board_body(
-                    &cards,
-                    cards_by_board.get(&id).map(Vec::as_slice),
-                    &entries_by_card,
-                ),
-            }),
-    )
-    .await?;
-
-    insert_search_documents(
-        &txn,
-        cards.into_iter().map(|(id, board_id, title, _)| {
-            let body = search_card_body(&title, entries_by_card.get(&id).map(Vec::as_slice));
-
-            SearchDocument {
-                item_type: "card",
-                item_id: id,
-                parent_id: Some(board_id),
-                project_id: board_projects.get(&board_id).copied().flatten(),
-                title,
-                body,
-            }
-        }),
-    )
-    .await?;
-
-    insert_search_documents(
-        &txn,
-        entries_by_card.into_iter().flat_map(|(card_id, entries)| {
-            let parent = card_boards
-                .get(&card_id)
-                .copied()
-                .map(|board_id| (board_id, board_projects.get(&board_id).copied().flatten()));
-
-            entries.into_iter().filter_map(move |entry| {
-                let (board_id, project_id) = parent?;
-                Some(SearchDocument {
-                    item_type: "entry",
-                    item_id: entry.id,
-                    parent_id: Some(board_id),
-                    project_id,
-                    title: entry.title,
-                    body: entry.description,
-                })
-            })
-        }),
-    )
+    txn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "UPDATE castle_search_state SET indexed_revision = ? WHERE id = 1",
+        [Value::from(source_revision)],
+    ))
     .await?;
 
     txn.commit().await?;
 
+    Ok(true)
+}
+
+async fn search_index_revisions(db: &impl ConnectionTrait) -> Result<(i64, i64), DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT source_revision, indexed_revision FROM castle_search_state WHERE id = 1",
+        ))
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("search index revision row".into()))?;
+
+    Ok((
+        row.try_get("", "source_revision")?,
+        row.try_get("", "indexed_revision")?,
+    ))
+}
+
+async fn current_search_index_snapshot(
+    db: &(impl ConnectionTrait + TransactionTrait<Transaction = sea_orm::DatabaseTransaction>),
+) -> Result<sea_orm::DatabaseTransaction, DbErr> {
+    loop {
+        let txn = db.begin().await?;
+        let (source_revision, indexed_revision) = match search_index_revisions(&txn).await {
+            Ok(revisions) => revisions,
+            Err(error) => {
+                txn.rollback().await?;
+                return Err(error);
+            }
+        };
+
+        if source_revision == indexed_revision {
+            return Ok(txn);
+        }
+
+        txn.rollback().await?;
+        ensure_search_index(db).await?;
+    }
+}
+
+async fn rebuild_note_search_documents(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+    let mut after_id = i64::MIN;
+    loop {
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT n.id, n.project_id, n.title, length(CAST(n.cached_content AS BLOB)) AS body_bytes \
+                 FROM note n \
+                 WHERE n.deleted_at IS NULL \
+                     AND (n.project_id IS NULL OR n.project_id IN (SELECT id FROM project WHERE deleted_at IS NULL)) \
+                     AND n.id > ? \
+                 ORDER BY n.id LIMIT ?",
+                [
+                    Value::from(after_id),
+                    Value::from(SEARCH_SOURCE_PAGE_LIMIT as i64),
+                ],
+            ))
+            .await?;
+
+        if rows.is_empty() {
+            break;
+        }
+
+        let mut notes = Vec::with_capacity(rows.len());
+        for row in rows {
+            notes.push(NoteSearchMetadata {
+                id: row.try_get("", "id")?,
+                project_id: row.try_get("", "project_id")?,
+                title: row.try_get("", "title")?,
+                body_bytes: usize::try_from(row.try_get::<i64>("", "body_bytes")?.max(0))
+                    .unwrap_or(usize::MAX),
+            });
+        }
+        after_id = notes.last().map(|note| note.id).unwrap_or(after_id);
+
+        let mut start = 0;
+        while start < notes.len() {
+            let end = search_source_batch_end(&notes, start, |note| note.body_bytes);
+            let batch = &notes[start..end];
+            let mut body_by_id = load_note_bodies(db, batch.iter().map(|note| note.id)).await?;
+            let documents = batch
+                .iter()
+                .map(|note| {
+                    Ok(SearchDocument {
+                        item_type: "note",
+                        item_id: note.id,
+                        parent_id: Some(note.id),
+                        project_id: note.project_id,
+                        title: note.title.clone(),
+                        body: body_by_id.remove(&note.id).ok_or_else(|| {
+                            DbErr::RecordNotFound("note body during search rebuild".into())
+                        })?,
+                    })
+                })
+                .collect::<Result<Vec<_>, DbErr>>()?;
+            insert_search_documents(db, documents).await?;
+            start = end;
+        }
+    }
+
     Ok(())
+}
+
+async fn rebuild_board_search_documents(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+    let mut after_id = i64::MIN;
+    loop {
+        let rows = load_board_metadata_page(db, after_id).await?;
+        if rows.is_empty() {
+            break;
+        }
+        after_id = rows.last().map(|board| board.id).unwrap_or(after_id);
+
+        for board in rows {
+            let mut body = String::new();
+            let mut after_position = i32::MIN;
+            let mut after_card_id = i64::MIN;
+            let mut has_card = false;
+            loop {
+                let cards =
+                    load_board_card_metadata_page(db, board.id, after_position, after_card_id)
+                        .await?;
+                if cards.is_empty() {
+                    break;
+                }
+                if let Some(last) = cards.last() {
+                    after_position = last.position;
+                    after_card_id = last.id;
+                }
+
+                for card in cards {
+                    if has_card {
+                        body.push_str("\n\n");
+                    }
+                    has_card = true;
+                    append_search_card_header(&mut body, &card.title);
+                    append_card_entries_to_body(db, card.id, &mut body).await?;
+                }
+            }
+
+            insert_search_documents(
+                db,
+                [SearchDocument {
+                    item_type: "board",
+                    item_id: board.id,
+                    parent_id: Some(board.id),
+                    project_id: board.project_id,
+                    title: board.title,
+                    body,
+                }],
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn rebuild_card_search_documents(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+    let mut after_id = i64::MIN;
+    loop {
+        let cards = load_card_metadata_page(db, after_id).await?;
+        if cards.is_empty() {
+            break;
+        }
+        after_id = cards.last().map(|card| card.id).unwrap_or(after_id);
+
+        for card in cards {
+            let mut body = String::new();
+            append_search_card_header(&mut body, &card.title);
+            append_card_entries_to_body(db, card.id, &mut body).await?;
+            insert_search_documents(
+                db,
+                [SearchDocument {
+                    item_type: "card",
+                    item_id: card.id,
+                    parent_id: Some(card.board_id),
+                    project_id: card.project_id,
+                    title: card.title,
+                    body,
+                }],
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn rebuild_entry_search_documents(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+    let mut after_id = i64::MIN;
+    loop {
+        let entries = load_entry_search_metadata_page(db, after_id).await?;
+        if entries.is_empty() {
+            break;
+        }
+        after_id = entries.last().map(|entry| entry.id).unwrap_or(after_id);
+
+        let mut start = 0;
+        while start < entries.len() {
+            let end = search_source_batch_end(&entries, start, |entry| entry.body_bytes);
+            let batch = &entries[start..end];
+            let mut body_by_id = load_entry_bodies(db, batch.iter().map(|entry| entry.id)).await?;
+            let documents = batch
+                .iter()
+                .map(|entry| {
+                    Ok(SearchDocument {
+                        item_type: "entry",
+                        item_id: entry.id,
+                        parent_id: Some(entry.board_id),
+                        project_id: entry.project_id,
+                        title: entry.title.clone(),
+                        body: body_by_id.remove(&entry.id).ok_or_else(|| {
+                            DbErr::RecordNotFound("entry body during search rebuild".into())
+                        })?,
+                    })
+                })
+                .collect::<Result<Vec<_>, DbErr>>()?;
+            insert_search_documents(db, documents).await?;
+            start = end;
+        }
+    }
+
+    Ok(())
+}
+
+struct NoteSearchMetadata {
+    id: i64,
+    project_id: Option<i64>,
+    title: String,
+    body_bytes: usize,
+}
+
+struct BoardSearchMetadata {
+    id: i64,
+    project_id: Option<i64>,
+    title: String,
+}
+
+struct CardSearchMetadata {
+    id: i64,
+    board_id: i64,
+    project_id: Option<i64>,
+    title: String,
+    position: i32,
+}
+
+struct EntrySearchMetadata {
+    id: i64,
+    board_id: i64,
+    project_id: Option<i64>,
+    title: String,
+    body_bytes: usize,
+}
+
+fn search_source_batch_end<T>(
+    sources: &[T],
+    start: usize,
+    body_bytes: impl Fn(&T) -> usize,
+) -> usize {
+    let mut end = start;
+    let mut current_body_bytes = 0;
+    while end < sources.len()
+        && !should_flush_search_document_chunk(
+            end - start,
+            current_body_bytes,
+            body_bytes(&sources[end]),
+        )
+    {
+        current_body_bytes = current_body_bytes.saturating_add(body_bytes(&sources[end]));
+        end += 1;
+    }
+    end
+}
+
+async fn load_note_bodies(
+    db: &impl ConnectionTrait,
+    ids: impl Iterator<Item = i64>,
+) -> Result<HashMap<i64, String>, DbErr> {
+    load_body_map(db, "note", "cached_content", ids).await
+}
+
+async fn load_entry_bodies(
+    db: &impl ConnectionTrait,
+    ids: impl Iterator<Item = i64>,
+) -> Result<HashMap<i64, String>, DbErr> {
+    load_body_map(db, "entry", "description", ids).await
+}
+
+async fn load_body_map(
+    db: &impl ConnectionTrait,
+    table: &str,
+    body_column: &str,
+    ids: impl Iterator<Item = i64>,
+) -> Result<HashMap<i64, String>, DbErr> {
+    let ids = ids.collect::<Vec<_>>();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let placeholders = std::iter::repeat_n("?", ids.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            format!("SELECT id, {body_column} AS body FROM {table} WHERE id IN ({placeholders})"),
+            ids.into_iter().map(Value::from),
+        ))
+        .await?;
+
+    let mut bodies = HashMap::with_capacity(rows.len());
+    for row in rows {
+        bodies.insert(row.try_get("", "id")?, row.try_get("", "body")?);
+    }
+    Ok(bodies)
+}
+
+async fn load_board_metadata_page(
+    db: &impl ConnectionTrait,
+    after_id: i64,
+) -> Result<Vec<BoardSearchMetadata>, DbErr> {
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT id, project_id, title FROM board \
+             WHERE deleted_at IS NULL \
+                 AND (project_id IS NULL OR project_id IN (SELECT id FROM project WHERE deleted_at IS NULL)) \
+                 AND id > ? ORDER BY id LIMIT ?",
+            [
+                Value::from(after_id),
+                Value::from(SEARCH_SOURCE_PAGE_LIMIT as i64),
+            ],
+        ))
+        .await?;
+
+    rows.into_iter()
+        .map(|row| {
+            Ok(BoardSearchMetadata {
+                id: row.try_get("", "id")?,
+                project_id: row.try_get("", "project_id")?,
+                title: row.try_get("", "title")?,
+            })
+        })
+        .collect()
+}
+
+async fn load_board_card_metadata_page(
+    db: &impl ConnectionTrait,
+    board_id: i64,
+    after_position: i32,
+    after_card_id: i64,
+) -> Result<Vec<CardSearchMetadata>, DbErr> {
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT id, board_id, title, position FROM card \
+             WHERE board_id = ? AND deleted_at IS NULL \
+                 AND (position > ? OR (position = ? AND id > ?)) \
+             ORDER BY position, id LIMIT ?",
+            [
+                Value::from(board_id),
+                Value::from(after_position),
+                Value::from(after_position),
+                Value::from(after_card_id),
+                Value::from(SEARCH_SOURCE_PAGE_LIMIT as i64),
+            ],
+        ))
+        .await?;
+
+    rows.into_iter()
+        .map(|row| {
+            Ok(CardSearchMetadata {
+                id: row.try_get("", "id")?,
+                board_id: row.try_get("", "board_id")?,
+                project_id: None,
+                title: row.try_get("", "title")?,
+                position: row.try_get("", "position")?,
+            })
+        })
+        .collect()
+}
+
+async fn load_card_metadata_page(
+    db: &impl ConnectionTrait,
+    after_id: i64,
+) -> Result<Vec<CardSearchMetadata>, DbErr> {
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT c.id, c.board_id, b.project_id, c.title \
+             FROM card c JOIN board b ON b.id = c.board_id \
+             WHERE c.deleted_at IS NULL AND b.deleted_at IS NULL \
+                 AND (b.project_id IS NULL OR b.project_id IN (SELECT id FROM project WHERE deleted_at IS NULL)) \
+                 AND c.id > ? ORDER BY c.id LIMIT ?",
+            [
+                Value::from(after_id),
+                Value::from(SEARCH_SOURCE_PAGE_LIMIT as i64),
+            ],
+        ))
+        .await?;
+
+    rows.into_iter()
+        .map(|row| {
+            Ok(CardSearchMetadata {
+                id: row.try_get("", "id")?,
+                board_id: row.try_get("", "board_id")?,
+                project_id: row.try_get("", "project_id")?,
+                title: row.try_get("", "title")?,
+                position: 0,
+            })
+        })
+        .collect()
+}
+
+async fn load_entry_search_metadata_page(
+    db: &impl ConnectionTrait,
+    after_id: i64,
+) -> Result<Vec<EntrySearchMetadata>, DbErr> {
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT e.id, b.id AS board_id, b.project_id, e.title, \
+                 length(CAST(e.description AS BLOB)) AS body_bytes \
+             FROM entry e JOIN card c ON c.id = e.card_id JOIN board b ON b.id = c.board_id \
+             WHERE e.deleted_at IS NULL AND e.archived = 0 AND c.deleted_at IS NULL AND b.deleted_at IS NULL \
+                 AND (b.project_id IS NULL OR b.project_id IN (SELECT id FROM project WHERE deleted_at IS NULL)) \
+                 AND e.id > ? ORDER BY e.id LIMIT ?",
+            [
+                Value::from(after_id),
+                Value::from(SEARCH_SOURCE_PAGE_LIMIT as i64),
+            ],
+        ))
+        .await?;
+
+    rows.into_iter()
+        .map(|row| {
+            Ok(EntrySearchMetadata {
+                id: row.try_get("", "id")?,
+                board_id: row.try_get("", "board_id")?,
+                project_id: row.try_get("", "project_id")?,
+                title: row.try_get("", "title")?,
+                body_bytes: usize::try_from(row.try_get::<i64>("", "body_bytes")?.max(0))
+                    .unwrap_or(usize::MAX),
+            })
+        })
+        .collect()
+}
+
+async fn append_card_entries_to_body(
+    db: &impl ConnectionTrait,
+    card_id: i64,
+    body: &mut String,
+) -> Result<(), DbErr> {
+    let mut after_position = i32::MIN;
+    let mut after_id = i64::MIN;
+    loop {
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT id, title, position, length(CAST(description AS BLOB)) AS body_bytes \
+                 FROM entry WHERE card_id = ? AND deleted_at IS NULL AND archived = 0 \
+                     AND (position > ? OR (position = ? AND id > ?)) \
+                 ORDER BY position, id LIMIT ?",
+                [
+                    Value::from(card_id),
+                    Value::from(after_position),
+                    Value::from(after_position),
+                    Value::from(after_id),
+                    Value::from(SEARCH_SOURCE_PAGE_LIMIT as i64),
+                ],
+            ))
+            .await?;
+
+        if rows.is_empty() {
+            break;
+        }
+
+        let entries = rows
+            .into_iter()
+            .map(|row| {
+                Ok(EntryBodyMetadata {
+                    id: row.try_get("", "id")?,
+                    title: row.try_get("", "title")?,
+                    position: row.try_get("", "position")?,
+                    body_bytes: usize::try_from(row.try_get::<i64>("", "body_bytes")?.max(0))
+                        .unwrap_or(usize::MAX),
+                })
+            })
+            .collect::<Result<Vec<_>, DbErr>>()?;
+
+        if let Some(last) = entries.last() {
+            after_position = last.position;
+            after_id = last.id;
+        }
+
+        let mut start = 0;
+        while start < entries.len() {
+            let end = search_source_batch_end(&entries, start, |entry| entry.body_bytes);
+            let batch = &entries[start..end];
+            let body_by_id = load_entry_bodies(db, batch.iter().map(|entry| entry.id)).await?;
+            for entry in batch {
+                let description = body_by_id.get(&entry.id).ok_or_else(|| {
+                    DbErr::RecordNotFound("entry body during search rebuild".into())
+                })?;
+                append_search_entry_line(body, &entry.title, description);
+            }
+            start = end;
+        }
+    }
+
+    Ok(())
+}
+
+struct EntryBodyMetadata {
+    id: i64,
+    title: String,
+    position: i32,
+    body_bytes: usize,
+}
+
+fn append_search_card_header(body: &mut String, title: &str) {
+    body.push_str("## ");
+    body.push_str(title);
+}
+
+fn append_search_entry_line(body: &mut String, title: &str, description: &str) {
+    body.push_str("\n- ");
+    body.push_str(title);
+    if !description.trim().is_empty() {
+        body.push_str(": ");
+        body.push_str(description);
+    }
 }
 
 pub async fn search_workspace(
@@ -274,46 +652,59 @@ pub async fn search_workspace(
     let Some(match_query) = fts_query(query) else {
         return Ok(Vec::new());
     };
-    let rows = db
+    let txn = current_search_index_snapshot(db).await?;
+    let rows = txn
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            search_match_sql(&preview_anchor_terms(&match_query)),
-            [match_query.into(), (limit as i64).into()],
+            SEARCH_RANK_SQL,
+            [Value::from(match_query.clone()), Value::from(limit as i64)],
         ))
         .await?;
-
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-
+    let text_query = SearchTextQuery::new(query);
     let mut search_rows = Vec::with_capacity(rows.len());
     for row in rows {
         let item_type: String = row.try_get("", "item_type")?;
-        let open_id: i64 = row.try_get("", "open_id")?;
-
+        let rowid: i64 = row.try_get("", "search_rowid")?;
+        let detail = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT highlight(search_index, 4, char(1), char(2)) AS highlighted_title, \
+             snippet(search_index, 5, char(1), char(2), '...', 18) AS snippet, \
+             highlight(search_index, 5, char(1), char(2)) AS highlighted_body \
+             FROM search_index WHERE search_index MATCH ? AND rowid = ?",
+                [Value::from(match_query.clone()), Value::from(rowid)],
+            ))
+            .await?
+            .ok_or_else(|| DbErr::RecordNotFound("ranked search document".into()))?;
+        let highlighted_body: String = detail.try_get("", "highlighted_body")?;
+        let (body, markers) = unmark_search_body(&highlighted_body);
+        let match_range = text_query
+            .best_range(&body)
+            .filter(|candidate| {
+                markers
+                    .iter()
+                    .any(|marker| candidate.start < marker.end && marker.start < candidate.end)
+            })
+            .or_else(|| markers.first().cloned());
+        let (preview, preview_start) = search_body_excerpt(&body, &markers, match_range.as_ref());
+        let is_note = item_type == "note";
         search_rows.push(SearchRow {
             item_type,
             item_id: row.try_get("", "item_id")?,
-            open_id,
+            open_id: row.try_get("", "open_id")?,
             project_id: row.try_get("", "project_id")?,
             title: row.try_get("", "title")?,
-            highlighted_title: row.try_get("", "highlighted_title")?,
-            snippet: row.try_get("", "snippet")?,
-            preview: row.try_get("", "preview")?,
-            match_range: match (
-                row.try_get::<Option<i64>>("", "match_start")?,
-                row.try_get::<Option<i64>>("", "match_end")?,
-            ) {
-                (Some(start), Some(end)) => usize::try_from(start)
-                    .ok()
-                    .zip(usize::try_from(end).ok())
-                    .filter(|(start, end)| start < end),
-                _ => None,
-            },
+            highlighted_title: detail.try_get("", "highlighted_title")?,
+            snippet: detail.try_get("", "snippet")?,
+            preview,
+            match_range: match_range
+                .filter(|_| is_note)
+                .map(|range| (range.start, range.end)),
+            preview_source_offset: is_note.then_some(preview_start),
         });
     }
 
-    let parent_titles = load_search_parent_titles(db, &search_rows).await?;
+    let parent_titles = load_search_parent_titles(&txn, &search_rows).await?;
 
     let mut results = Vec::with_capacity(search_rows.len());
     for row in search_rows {
@@ -336,6 +727,7 @@ pub async fn search_workspace(
             open_id: row.open_id as u32,
             project_id: row.project_id.map(|id| id as u32),
             match_range: row.match_range,
+            preview_source_offset: row.preview_source_offset,
             parent_title,
             title: row.title,
             highlighted_title: row.highlighted_title,
@@ -344,7 +736,64 @@ pub async fn search_workspace(
         });
     }
 
+    txn.commit().await?;
     Ok(results)
+}
+
+fn unmark_search_body(marked: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut body = String::with_capacity(marked.len());
+    let mut markers = Vec::new();
+    let mut start = None;
+    for ch in marked.chars() {
+        match ch {
+            '\u{1}' => start = Some(body.len()),
+            '\u{2}' => {
+                if let Some(start) = start.take() {
+                    markers.push(start..body.len());
+                }
+            }
+            _ => body.push(ch),
+        }
+    }
+    (body, markers)
+}
+
+fn search_body_excerpt(
+    body: &str,
+    markers: &[std::ops::Range<usize>],
+    target: Option<&std::ops::Range<usize>>,
+) -> (String, usize) {
+    let anchor = target.map(|range| range.start).unwrap_or(0);
+    let start = body[..anchor]
+        .char_indices()
+        .rev()
+        .nth(SEARCH_PREVIEW_LOOKBACK as usize - 1)
+        .map(|(offset, _)| offset)
+        .unwrap_or(0);
+
+    let end = body[start..]
+        .char_indices()
+        .nth(SEARCH_PREVIEW_CHARS as usize)
+        .map(|(offset, _)| start + offset)
+        .unwrap_or(body.len())
+        .max(target.map(|range| range.end).unwrap_or(0));
+
+    let mut preview = String::with_capacity(end - start);
+    let mut cursor = start;
+    for marker in markers
+        .iter()
+        .filter(|range| range.start < end && range.end > start)
+    {
+        let marker_start = marker.start.max(start);
+        let marker_end = marker.end.min(end);
+        preview.push_str(&body[cursor..marker_start]);
+        preview.push('\u{1}');
+        preview.push_str(&body[marker_start..marker_end]);
+        preview.push('\u{2}');
+        cursor = marker_end;
+    }
+    preview.push_str(&body[cursor..end]);
+    (preview, start)
 }
 
 async fn load_search_parent_titles(
@@ -440,109 +889,16 @@ async fn load_search_parent_titles(
     Ok(parent_titles)
 }
 
-fn preview_anchor_terms(match_query: &str) -> Vec<String> {
-    match_query
-        .split(' ')
-        .filter_map(|term| {
-            let term = term
-                .strip_suffix('*')
-                .unwrap_or(term)
-                .to_ascii_lowercase()
-                .replace('\'', "''");
-            (!term.is_empty()).then_some(term)
-        })
-        .collect()
-}
-
-fn window_term_score(body: &str, candidate: &str, terms: &[String]) -> String {
-    let mut hits = Vec::with_capacity(terms.len());
-    for term in terms.iter() {
-        hits.push(format!(
-            "(instr(substr({body}, max(({candidate}) - {lookback}, 1), {window}), char(1) || '{term}') > 0)",
-            lookback = SEARCH_PREVIEW_LOOKBACK,
-            window = SEARCH_PREVIEW_WINDOW,
-        ));
-    }
-    format!(
-        "CASE WHEN ({candidate}) > 0 THEN ({hits}) ELSE -1 END",
-        hits = hits.join(" + "),
-    )
-}
-
-fn first_occurrence_position(terms: &[String], candidates: &[String]) -> String {
-    let mut scores = Vec::with_capacity(candidates.len());
-    for candidate in candidates.iter() {
-        scores.push(window_term_score("highlighted_body", candidate, terms));
-    }
-    let mut keys = Vec::with_capacity(candidates.len());
-    for (candidate, score) in candidates.iter().zip(scores.iter()) {
-        keys.push(format!("(({score}) * 1000000000 + ({candidate}))"));
-    }
-    let max_key = keys.join(", ");
-    let mut branches = String::new();
-    for (candidate, key) in candidates.iter().zip(keys.iter()) {
-        branches.push_str(&format!(
-            "WHEN ({candidate}) > 0 AND ({key}) = max({max_key}) THEN ({candidate}) ",
-        ));
-    }
-    format!("CASE {branches}ELSE NULL END")
-}
-
-fn best_occurrence_position(terms: &[String], longest: &str) -> String {
-    let score = window_term_score("highlighted_body", "occ.pos", terms);
-    format!(
-        "CASE WHEN length(highlighted_body) <= {body_limit} THEN (
-            WITH RECURSIVE occ(pos, depth) AS (
-                SELECT instr(highlighted_body, char(1) || '{longest}'), 1
-                UNION ALL
-                SELECT occ.pos + instr(substr(highlighted_body, occ.pos + 1), char(1) || '{longest}'), occ.depth + 1
-                FROM occ
-                WHERE occ.pos > 0
-                  AND occ.depth < {depth_limit}
-                  AND instr(substr(highlighted_body, occ.pos + 1), char(1) || '{longest}') > 0
-            )
-            SELECT scored.pos FROM (
-                SELECT occ.pos AS pos, ({score}) AS s FROM occ WHERE occ.pos > 0
-            ) AS scored
-            ORDER BY scored.s DESC, scored.pos DESC
-            LIMIT 1
-        ) ELSE NULL END",
-        body_limit = SEARCH_ANCHOR_BODY_LIMIT,
-        depth_limit = SEARCH_ANCHOR_DEPTH_LIMIT,
-    )
-}
-
-fn search_match_sql(terms: &[String]) -> String {
-    // For multi-term queries the occurrences of the longest (most selective)
-    // term join the other terms through bounded enumeration, so a late tight
-    // cluster of matches beats early scattered single-term matches.
-    let mut candidates = Vec::with_capacity(terms.len());
-    for term in terms {
-        candidates.push(format!("instr(highlighted_body, char(1) || '{term}')"));
-    }
-    let longest = terms.iter().max_by_key(|term| term.chars().count());
-    let match_position = match (candidates.len(), longest) {
-        (1, _) => format!("NULLIF(({candidate}), 0)", candidate = candidates[0]),
-        (_, Some(longest)) => {
-            let enumerated = best_occurrence_position(terms, longest);
-            let fallback = first_occurrence_position(terms, &candidates);
-            format!("COALESCE(({enumerated}), ({fallback}))")
-        }
-        _ => "NULL".to_string(),
-    };
-    format!(
-        "WITH matched AS (
+const SEARCH_RANK_SQL: &str = r"WITH matched AS (
             SELECT
+                search_index.rowid AS search_rowid,
                 item_type,
                 item_id,
                 parent_id,
                 project_id,
                 title,
-                body,
                 bm25(search_index) AS relevance,
-                highlight(search_index, 4, char(1), char(2)) AS highlighted_title,
-                snippet(search_index, 5, char(1), char(2), '...', 18) AS snippet,
-                lower(highlight(search_index, 5, char(1), char(2))) AS highlighted_body
+                instr(highlight(search_index, 4, char(1), char(2)), char(1)) > 0 AS title_match
             FROM search_index
             WHERE search_index MATCH ?
         ), deduplicated AS (
@@ -550,7 +906,7 @@ fn search_match_sql(terms: &[String]) -> String {
             FROM matched AS candidate
             WHERE NOT (
                 (candidate.item_type = 'card'
-                    AND instr(candidate.highlighted_title, char(1)) = 0
+                    AND candidate.title_match = 0
                     AND EXISTS (
                         SELECT 1
                         FROM matched AS descendant
@@ -560,7 +916,7 @@ fn search_match_sql(terms: &[String]) -> String {
                             AND nested_entry.card_id = candidate.item_id
                     ))
                 OR (candidate.item_type = 'board'
-                    AND instr(candidate.highlighted_title, char(1)) = 0
+                    AND candidate.title_match = 0
                     AND EXISTS (
                         SELECT 1
                         FROM matched AS descendant
@@ -568,45 +924,7 @@ fn search_match_sql(terms: &[String]) -> String {
                             AND descendant.parent_id = candidate.item_id
                     ))
             )
-        ), limited AS (
-            SELECT * FROM deduplicated ORDER BY relevance LIMIT ?
-        ), positioned AS (
-            SELECT limited.*, ({match_position}) AS match_position
-            FROM limited
-        )
-        SELECT
-            item_type,
-            item_id,
-            COALESCE(parent_id, item_id) AS open_id,
-            project_id,
-            title,
-            highlighted_title,
-            snippet,
-            substr(
-                highlighted_body,
-                CASE WHEN match_position > 0 THEN max(match_position - {lookback}, 1) ELSE 1 END,
-                {preview}
-            ) AS preview,
-            CASE WHEN item_type = 'note' AND match_position > 0 THEN
-                length(CAST(substr(body, 1, length(replace(replace(
-                    substr(highlighted_body, 1, match_position - 1),
-                    char(1), ''), char(2), ''))) AS BLOB))
-            END AS match_start,
-            CASE WHEN item_type = 'note' AND match_position > 0 THEN
-                length(CAST(substr(body, 1, length(replace(replace(
-                    substr(
-                        highlighted_body,
-                        1,
-                        match_position + instr(substr(highlighted_body, match_position + 1), char(2)) - 1
-                    ),
-                    char(1), ''), char(2), ''))) AS BLOB))
-            END AS match_end
-        FROM positioned
-        ORDER BY relevance",
-        lookback = SEARCH_PREVIEW_LOOKBACK,
-        preview = SEARCH_PREVIEW_CHARS,
-    )
-}
+        ) SELECT *, COALESCE(parent_id, item_id) AS open_id FROM deduplicated ORDER BY relevance, search_rowid LIMIT ?";
 
 fn search_card_body(title: &str, entries: Option<&[EntrySearchSource]>) -> String {
     let mut body = String::with_capacity(search_card_body_capacity(title, entries));
@@ -692,9 +1010,8 @@ fn search_card_body_capacity(title: &str, entries: Option<&[EntrySearchSource]>)
 }
 
 fn fts_query(query: &str) -> Option<String> {
-    let raw_terms = query
-        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-        .filter(|term| !term.is_empty())
+    let raw_terms = text_match::word_spans(query)
+        .map(|range| &query[range])
         .collect::<Vec<_>>();
 
     let multi_term = raw_terms.len() > 1;
@@ -706,7 +1023,7 @@ fn fts_query(query: &str) -> Option<String> {
         .collect::<Vec<_>>();
 
     if terms.is_empty() {
-        terms = raw_terms.iter().map(|term| (*term).to_string()).collect();
+        terms = raw_terms.iter().map(|term| format!("\"{term}\"")).collect();
     }
 
     if terms.is_empty() {
@@ -724,9 +1041,9 @@ fn fts_query_term(term: &str, multi_term: bool, is_last_term: bool) -> Option<St
     }
 
     if multi_term && char_count <= 2 && !is_last_term {
-        Some(term.to_string())
+        Some(format!("\"{term}\""))
     } else {
-        Some(format!("{term}*"))
+        Some(format!("\"{term}\"*"))
     }
 }
 
@@ -749,6 +1066,7 @@ struct SearchRow {
     snippet: String,
     preview: String,
     match_range: Option<(usize, usize)>,
+    preview_source_offset: Option<usize>,
 }
 
 struct EntrySearchSource {
@@ -761,7 +1079,6 @@ struct EntrySearchSource {
 struct CardSearchSource {
     index: usize,
     id: i64,
-    position: i32,
 }
 
 async fn insert_search_documents(
@@ -1147,11 +1464,7 @@ async fn board_search_body(
     let sources = cards
         .iter()
         .enumerate()
-        .map(|(index, (id, _, _, position))| CardSearchSource {
-            index,
-            id: *id,
-            position: *position,
-        })
+        .map(|(index, (id, _, _, _))| CardSearchSource { index, id: *id })
         .collect::<Vec<_>>();
 
     let mut ordered_sources = sources;
@@ -1316,11 +1629,7 @@ async fn index_visible_board_subtree(
     let sources = cards
         .iter()
         .enumerate()
-        .map(|(index, (id, _, _, position))| CardSearchSource {
-            index,
-            id: *id,
-            position: *position,
-        })
+        .map(|(index, (id, _, _, _))| CardSearchSource { index, id: *id })
         .collect::<Vec<_>>();
     let mut ordered_sources = sources;
     ordered_sources.sort_by_key(|card| {
@@ -1493,10 +1802,10 @@ async fn index_visible_project_subtree(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
 
     use super::{
-        SEARCH_INSERT_BODY_BUDGET, SearchResultKind, fts_query, preview_anchor_terms,
+        SEARCH_INSERT_BODY_BUDGET, SEARCH_SOURCE_PAGE_LIMIT, SearchResultKind, fts_query,
         rebuild_search_index, search_workspace, should_flush_search_document_chunk,
     };
     use crate::test_alloc;
@@ -1507,6 +1816,13 @@ mod tests {
         ActiveModelTrait, ActiveValue::Set, ConnectionTrait, Database, DbBackend, MockDatabase,
         Value,
     };
+
+    fn clean_search_revision_row() -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("source_revision".to_string(), Value::from(0_i64)),
+            ("indexed_revision".to_string(), Value::from(0_i64)),
+        ])
+    }
 
     #[test]
     fn search_insert_batches_cap_accumulated_large_bodies() {
@@ -1701,6 +2017,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamed_rebuild_preserves_documents_across_source_pages() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        const ITEM_COUNT: i64 = SEARCH_SOURCE_PAGE_LIMIT as i64 + 1;
+        board::ActiveModel {
+            id: Set(1),
+            title: Set("Page boundary board".to_string()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await?;
+
+        for id in 1..=ITEM_COUNT {
+            note::ActiveModel {
+                id: Set(id),
+                title: Set(format!("Page note {id}")),
+                project_id: Set(None),
+                file_path: Set(None),
+                file_managed_by_app: Set(false),
+                cached_content: Set(format!("note boundary marker {id}")),
+                file_missing_since: Set(None),
+                created_at: Set(id),
+                updated_at: Set(id),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await?;
+            card::ActiveModel {
+                id: Set(id),
+                title: Set(format!("Page card {id}")),
+                board_id: Set(1),
+                position: Set(id as i32),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await?;
+            entry::ActiveModel {
+                id: Set(id),
+                title: Set(format!("Page entry {id}")),
+                description: Set(format!("entry boundary marker {id}")),
+                card_id: Set(id),
+                position: Set(0),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await?;
+        }
+
+        for _ in 0..2 {
+            rebuild_search_index(&db).await?;
+            let rows = db
+                .query_all_raw(sea_orm::Statement::from_string(
+                    sea_orm::DbBackend::Sqlite,
+                    "SELECT item_type, COUNT(*) AS document_count, COUNT(DISTINCT item_id) AS unique_count \
+                     FROM search_index GROUP BY item_type",
+                ))
+                .await?;
+            let mut index_counts = HashMap::new();
+            for row in rows {
+                index_counts.insert(
+                    row.try_get::<String>("", "item_type")?,
+                    (
+                        row.try_get::<i64>("", "document_count")?,
+                        row.try_get::<i64>("", "unique_count")?,
+                    ),
+                );
+            }
+
+            assert_eq!(index_counts.get("note"), Some(&(ITEM_COUNT, ITEM_COUNT)));
+            assert_eq!(index_counts.get("board"), Some(&(1, 1)));
+            assert_eq!(index_counts.get("card"), Some(&(ITEM_COUNT, ITEM_COUNT)));
+            assert_eq!(index_counts.get("entry"), Some(&(ITEM_COUNT, ITEM_COUNT)));
+        }
+
+        let results = search_workspace(&db, "boundary marker 129", 20).await?;
+        assert!(results.iter().any(|result| {
+            result.kind == SearchResultKind::Entry && result.item_id == ITEM_COUNT as u32
+        }));
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn search_prefers_matching_board_entries_over_aggregate_ancestors() -> Result<()> {
         let db = Database::connect("sqlite::memory:").await?;
         Migrator::up(&db, None).await?;
@@ -1852,7 +2252,7 @@ mod tests {
             .expect("matched word should be in note body");
         assert_eq!(
             result.match_range,
-            Some((match_start, match_start + "What".len()))
+            Some((match_start, match_start + "What the".len()))
         );
 
         let prefix_result = search_workspace(&db, "th", 10)
@@ -1870,6 +2270,287 @@ mod tests {
 
         let title_match = search_workspace(&db, "needle", 10).await?.remove(0);
         assert_eq!(title_match.match_range, None);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn note_search_range_includes_a_contiguous_multi_word_query() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let body = "## What we learned\n\nThe note body continues here.";
+        note::ActiveModel {
+            title: Set("The Bug".to_string()),
+            project_id: Set(None),
+            file_path: Set(None),
+            file_managed_by_app: Set(false),
+            cached_content: Set(body.to_string()),
+            file_missing_since: Set(None),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await?;
+        rebuild_search_index(&db).await?;
+
+        let result = search_workspace(&db, "what we learned", 10)
+            .await?
+            .into_iter()
+            .next()
+            .expect("the note should match the full query");
+        let phrase_start = body
+            .find("What we learned")
+            .expect("the matching phrase should be in the note body");
+        assert_eq!(
+            result.match_range,
+            Some((phrase_start, phrase_start + "What we learned".len()))
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn note_search_range_does_not_treat_unicode_suffix_as_a_word_boundary() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let body = "What thé is visible";
+        note::ActiveModel {
+            title: Set("Unicode prefix search".to_string()),
+            project_id: Set(None),
+            file_path: Set(None),
+            file_managed_by_app: Set(false),
+            cached_content: Set(body.to_string()),
+            file_missing_since: Set(None),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await?;
+        rebuild_search_index(&db).await?;
+
+        let result = search_workspace(&db, "What th", 10)
+            .await?
+            .into_iter()
+            .next()
+            .expect("the indexed Unicode prefix should match");
+        assert_eq!(result.match_range, Some((0, "What thé".len())));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn note_search_range_prefers_full_query_phrase_over_later_anchor_term() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let body = "## Readable Board References\n\nWhat a great start to be here.\n\n## Fast writing\n\nUse /board, /list, /card, or /board-view at the start of a line or after whitespace.";
+        note::ActiveModel {
+            title: Set("Readable Board References Showcase".to_string()),
+            project_id: Set(None),
+            file_path: Set(None),
+            file_managed_by_app: Set(false),
+            cached_content: Set(body.to_string()),
+            file_missing_since: Set(None),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await?;
+        rebuild_search_index(&db).await?;
+
+        let result = search_workspace(&db, "What a great start to be here", 10)
+            .await?
+            .into_iter()
+            .next()
+            .expect("the note should match the phrase");
+        let phrase_start = body
+            .find("What a great start to be here")
+            .expect("the matching phrase should be in the note body");
+        assert_eq!(
+            result.match_range,
+            Some((
+                phrase_start,
+                phrase_start + "What a great start to be here".len()
+            ))
+        );
+        let preview_source_offset = result
+            .preview_source_offset
+            .expect("body matches should include a preview source offset");
+        assert!(preview_source_offset <= phrase_start);
+        assert!(body.is_char_boundary(preview_source_offset));
+        assert!(
+            result
+                .preview
+                .replace(['\u{1}', '\u{2}'], "")
+                .to_ascii_lowercase()
+                .contains("what a great start to be here"),
+            "the preview excerpt should include the selected query phrase"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn note_search_range_follows_the_selected_anchor_past_earlier_scatter() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let body = "## What happened? We learned.\n\n## What we learned\n\n## What we learned";
+        note::ActiveModel {
+            title: Set("Repeated search phrase".to_string()),
+            project_id: Set(None),
+            file_path: Set(None),
+            file_managed_by_app: Set(false),
+            cached_content: Set(body.to_string()),
+            file_missing_since: Set(None),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await?;
+        rebuild_search_index(&db).await?;
+
+        let result = search_workspace(&db, "What we learned", 10)
+            .await?
+            .into_iter()
+            .next()
+            .expect("the note should match the repeated phrase");
+        let phrase_start = body
+            .find("What we learned")
+            .expect("the first complete phrase should be in the note body");
+        assert_eq!(
+            result.match_range,
+            Some((phrase_start, phrase_start + "What we learned".len()))
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn note_search_finds_exact_phrase_after_many_anchor_hits_in_a_long_body() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let body = format!(
+            "{}{}\nWhat we learned",
+            "learned ".repeat(300),
+            "padding ".repeat(9000),
+        );
+        assert!(body.len() > 65_536);
+        note::ActiveModel {
+            title: Set("Long search note".to_string()),
+            project_id: Set(None),
+            file_path: Set(None),
+            file_managed_by_app: Set(false),
+            cached_content: Set(body.clone()),
+            file_missing_since: Set(None),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await?;
+        rebuild_search_index(&db).await?;
+
+        let result = search_workspace(&db, "What we learned", 10)
+            .await?
+            .into_iter()
+            .next()
+            .expect("the note should match the phrase after the repeated anchors");
+        let phrase_start = body
+            .rfind("What we learned")
+            .expect("the exact phrase should be present at the end");
+        assert_eq!(
+            result.match_range,
+            Some((phrase_start, phrase_start + "What we learned".len()))
+        );
+        assert!(
+            result
+                .preview
+                .replace(['\u{1}', '\u{2}'], "")
+                .to_ascii_lowercase()
+                .contains("what we learned")
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn note_search_phrase_range_uses_utf8_byte_offsets() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let body = "Başlangıç 東京 🧭\n\n## What we learned";
+        note::ActiveModel {
+            title: Set("Unicode search phrase".to_string()),
+            project_id: Set(None),
+            file_path: Set(None),
+            file_managed_by_app: Set(false),
+            cached_content: Set(body.to_string()),
+            file_missing_since: Set(None),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await?;
+        rebuild_search_index(&db).await?;
+
+        let result = search_workspace(&db, "What we learned", 10)
+            .await?
+            .into_iter()
+            .next()
+            .expect("the note should match the phrase after multibyte text");
+        let phrase_start = body
+            .find("What we learned")
+            .expect("the phrase should be in the note body");
+        assert_eq!(
+            result.match_range,
+            Some((phrase_start, phrase_start + "What we learned".len()))
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn note_search_phrase_range_accepts_unicode_punctuation_boundaries() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let body = "📌 What we learned— and applied";
+        note::ActiveModel {
+            title: Set("Unicode punctuation search".to_string()),
+            project_id: Set(None),
+            file_path: Set(None),
+            file_managed_by_app: Set(false),
+            cached_content: Set(body.to_string()),
+            file_missing_since: Set(None),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await?;
+        rebuild_search_index(&db).await?;
+
+        let result = search_workspace(&db, "What we learned", 10)
+            .await?
+            .into_iter()
+            .next()
+            .expect("the phrase before Unicode punctuation should match");
+        let phrase_start = body
+            .find("What we learned")
+            .expect("the phrase should be in the note body");
+        assert_eq!(
+            result.match_range,
+            Some((phrase_start, phrase_start + "What we learned".len()))
+        );
 
         Ok(())
     }
@@ -1902,59 +2583,65 @@ mod tests {
     async fn search_workspace_skips_catalog_for_empty_results() -> Result<()> {
         let empty_rows = || Vec::<BTreeMap<String, Value>>::new();
         let db = MockDatabase::new(DbBackend::Sqlite)
-            .append_query_results([empty_rows(), empty_rows(), empty_rows(), empty_rows()])
+            .append_query_results([vec![clean_search_revision_row()], empty_rows()])
             .into_connection();
 
         assert!(search_workspace(&db, "missing", 20).await?.is_empty());
 
-        assert_eq!(db.into_transaction_log().len(), 1);
+        let log = db.into_transaction_log();
+        assert_eq!(
+            log.iter()
+                .flat_map(|transaction| transaction.statements())
+                .filter(|statement| statement.sql.starts_with("WITH matched AS"))
+                .count(),
+            1
+        );
 
         Ok(())
     }
 
     #[tokio::test]
     async fn note_and_board_search_results_skip_parent_lookup() -> Result<()> {
-        let result_row = |item_type: &str, item_id: i64, title: &str| {
+        let rank = |item_type: &str, item_id: i64, title: &str| {
             BTreeMap::from([
+                ("search_rowid".to_string(), Value::from(item_id)),
                 ("item_type".to_string(), Value::from(item_type)),
                 ("item_id".to_string(), Value::from(item_id)),
                 ("open_id".to_string(), Value::from(item_id)),
                 ("project_id".to_string(), Value::from(Option::<i64>::None)),
                 ("title".to_string(), Value::from(title)),
-                ("highlighted_title".to_string(), Value::from(title)),
+            ])
+        };
+        let detail = || {
+            BTreeMap::from([
+                ("highlighted_title".to_string(), Value::from("title")),
                 ("snippet".to_string(), Value::from("matched text")),
-                ("preview".to_string(), Value::from("matched text")),
-                ("match_start".to_string(), Value::from(Option::<i64>::None)),
-                ("match_end".to_string(), Value::from(Option::<i64>::None)),
+                (
+                    "highlighted_body".to_string(),
+                    Value::from("\u{1}matched\u{2} text"),
+                ),
             ])
         };
         let db = MockDatabase::new(DbBackend::Sqlite)
-            .append_query_results([vec![
-                result_row("note", 1, "Note title"),
-                result_row("board", 2, "Board title"),
-            ]])
+            .append_query_results([
+                vec![clean_search_revision_row()],
+                vec![rank("note", 1, "Note"), rank("board", 2, "Board")],
+                vec![detail()],
+                vec![detail()],
+            ])
             .into_connection();
-
         let results = search_workspace(&db, "match", 20).await?;
-
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|result| result.parent_title.is_none()));
-        assert_eq!(
-            db.into_transaction_log().len(),
-            1,
-            "note and board results should only issue the search query"
+        let log = db.into_transaction_log();
+        assert!(
+            !log.iter()
+                .flat_map(|transaction| transaction.statements())
+                .any(|statement| statement.sql.contains("FROM card")
+                    || statement.sql.contains("FROM entry")),
+            "notes and boards do not load catalog parents"
         );
-
         Ok(())
-    }
-
-    #[test]
-    fn anchor_terms_derive_from_match_query() {
-        assert_eq!(
-            preview_anchor_terms("the* root* fix* was"),
-            vec!["the", "root", "fix", "was"]
-        );
-        assert_eq!(preview_anchor_terms("needle*"), vec!["needle"]);
     }
 
     #[tokio::test]
@@ -2299,14 +2986,17 @@ mod tests {
 
     #[test]
     fn fts_query_splits_hyphenated_terms() {
-        assert_eq!(fts_query("edge-case"), Some("edge* case*".to_string()));
+        assert_eq!(
+            fts_query("edge-case"),
+            Some(r#""edge"* "case"*"#.to_string())
+        );
     }
 
     #[test]
     fn fts_query_ignores_repeated_punctuation() {
         assert_eq!(
             fts_query("Rust / GPUI: search"),
-            Some("Rust* GPUI* search*".to_string())
+            Some(r#""Rust"* "GPUI"* "search"*"#.to_string())
         );
     }
 
@@ -2314,29 +3004,32 @@ mod tests {
     fn fts_query_does_not_prefix_single_letter_terms_in_phrases() {
         assert_eq!(
             fts_query("This is a working"),
-            Some("This* is working*".to_string())
+            Some(r#""This"* "is" "working"*"#.to_string())
         );
     }
 
     #[test]
     fn fts_query_keeps_single_letter_query_searchable() {
-        assert_eq!(fts_query("a"), Some("a*".to_string()));
+        assert_eq!(fts_query("a"), Some(r#""a"*"#.to_string()));
     }
 
     #[test]
     fn fts_query_prefixes_a_partial_short_final_term() {
-        assert_eq!(fts_query("ui state"), Some("ui state*".to_string()));
-        assert_eq!(fts_query("what th"), Some("what* th*".to_string()));
+        assert_eq!(fts_query("ui state"), Some(r#""ui" "state"*"#.to_string()));
+        assert_eq!(fts_query("what th"), Some(r#""what"* "th"*"#.to_string()));
     }
 
     #[test]
     fn fts_query_falls_back_to_exact_single_letter_terms() {
-        assert_eq!(fts_query("a i"), Some("a i".to_string()));
+        assert_eq!(fts_query("a i"), Some(r#""a" "i""#.to_string()));
     }
 
     #[test]
     fn fts_query_preserves_unicode_term_boundaries() {
-        assert_eq!(fts_query("café 東京"), Some("café* 東京*".to_string()));
+        assert_eq!(
+            fts_query("café 東京"),
+            Some(r#""café"* "東京"*"#.to_string())
+        );
     }
 
     #[test]

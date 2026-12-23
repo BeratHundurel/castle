@@ -12,10 +12,64 @@ use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 use crate::DocumentKind;
 use crate::action::{MoveLineDown, ToggleTask};
 
+use test_support::fixtures::REFACTOR as FORMATTED_SEARCH_FIXTURE;
+
 fn with_vim_editor(
     cx: &mut gpui_kit::TestAppContext,
     initial_content: &str,
     test: impl FnOnce(gpui_kit::Entity<DocumentEditorView>, &mut gpui_kit::VisualTestContext),
+) {
+    with_vim_editor_inner(cx, initial_content, None, None, |view, _, cx| {
+        test(view, cx)
+    });
+}
+
+fn with_vim_editor_navigating_while_loading(
+    cx: &mut gpui_kit::TestAppContext,
+    initial_content: &str,
+    pending_range: std::ops::Range<usize>,
+    test: impl FnOnce(gpui_kit::Entity<DocumentEditorView>, &mut gpui_kit::VisualTestContext),
+) {
+    with_vim_editor_inner(
+        cx,
+        initial_content,
+        Some(pending_range),
+        None,
+        |view, _, cx| {
+            test(view, cx);
+        },
+    );
+}
+
+fn with_vim_editor_search_result(
+    cx: &mut gpui_kit::TestAppContext,
+    content: &str,
+    query: &str,
+    test: impl FnOnce(
+        gpui_kit::Entity<DocumentEditorView>,
+        storage::workspace::search::SearchResult,
+        &mut gpui_kit::VisualTestContext,
+    ),
+) {
+    with_vim_editor_inner(cx, content, None, Some(query), |view, search_result, cx| {
+        test(
+            view,
+            search_result.expect("storage search should find the indexed fixture note"),
+            cx,
+        );
+    });
+}
+
+fn with_vim_editor_inner(
+    cx: &mut gpui_kit::TestAppContext,
+    initial_content: &str,
+    navigation_during_load: Option<std::ops::Range<usize>>,
+    search_query: Option<&str>,
+    test: impl FnOnce(
+        gpui_kit::Entity<DocumentEditorView>,
+        Option<storage::workspace::search::SearchResult>,
+        &mut gpui_kit::VisualTestContext,
+    ),
 ) {
     let runtime = tokio::runtime::Runtime::new().expect("Tokio test runtime should start");
     let _runtime_guard = runtime.enter();
@@ -36,54 +90,142 @@ fn with_vim_editor(
             Ok::<_, anyhow::Error>((db, note.id as u32))
         })
         .expect("Vim test database should initialize");
-    let settings_dir = std::env::temp_dir().join(format!(
-        "castle-vim-mode-focused-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock should be after the Unix epoch")
-            .as_nanos()
-    ));
+    let search_result = if let Some(query) = search_query {
+        let results = runtime
+            .block_on(async {
+                storage::workspace::search::rebuild_search_index(&db).await?;
+                storage::workspace::search::search_workspace(&db, query, 20).await
+            })
+            .expect("fixture note should be searchable");
+        Some(
+            results
+                .into_iter()
+                .find(|result| {
+                    result.kind == storage::workspace::search::SearchResultKind::Note
+                        && result.open_id == note_id
+                })
+                .expect("storage search should return the fixture note"),
+        )
+    } else {
+        None
+    };
+    let settings_dir = tempfile::tempdir().expect("isolated editor settings directory");
     let mut editor_view = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         cx.set_global(gpui_kit::component::Theme::default());
         gpui_kit::init(cx);
-        cx.set_global(AppSettings::load(settings_dir));
+        crate::init(cx);
+        cx.set_global(AppSettings::load(settings_dir.path()));
         AppSettings::set_editor_vim_mode(true, cx);
         AppSettings::set_editor_status_line_visible(false, cx);
         cx.bind_keys(crate::action::vim_key_bindings());
         cx.set_global(AppRuntime::new(Arc::new(db), PathBuf::new()));
-        cx.open_window(Default::default(), |window, cx| {
-            let view = DocumentEditorView::view(note_id, window, cx);
-            editor_view = Some(view.clone());
-            cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-        })
-        .expect("Vim test window should open")
+    });
+    let window = cx.add_window(|window, cx| {
+        let view = DocumentEditorView::view(note_id, window, cx);
+        editor_view = Some(view.clone());
+        gpui_kit::component::Root::new(view, window, cx)
     });
     let view = editor_view.expect("document editor should exist");
     let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
 
-    for _ in 0..100 {
+    if let Some(range) = navigation_during_load.clone() {
+        assert!(view.read_with(&cx, |editor, _| editor.persistence.is_loading));
+        cx.update(|window, cx| {
+            view.update(cx, |editor, cx| editor.navigate_to_range(range, window, cx));
+        });
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
         cx.run_until_parked();
         if view.read_with(&cx, |editor, _| !editor.persistence.is_loading) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(
+            std::time::Instant::now() < deadline,
+            "editor fixture did not finish loading"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(
         view.read_with(&cx, |editor, _| !editor.persistence.is_loading),
         "Vim test editor should finish loading"
     );
+    view.read_with(&cx, |editor, cx| {
+        assert!(editor.persistence.load_error.is_none());
+        assert_eq!(editor.editor.read(cx).value().as_str(), initial_content);
+    });
     cx.update(|window, cx| {
         view.update(cx, |editor, cx| {
-            editor.replace_content_for_test(initial_content, window, cx);
+            if navigation_during_load.is_none() {
+                editor.replace_content_for_test(initial_content, window, cx);
+            }
             editor.reset_vim_command();
             editor.focus_source_mode(window, cx);
         });
         let _ = window.draw(cx);
     });
 
-    test(view, &mut cx);
+    test(view, search_result, &mut cx);
+    cx.run_until_parked();
+    cx.quit();
+    cx.run_until_parked();
+}
+
+fn search_navigation_fixture() -> (String, std::ops::Range<usize>) {
+    const LINE_COUNT: usize = 240;
+    const TARGET_LINE: usize = 120;
+    let mut lines = (0..LINE_COUNT)
+        .map(|line| format!("Search navigation context line {line}"))
+        .collect::<Vec<_>>();
+    lines[TARGET_LINE] = "The result we need to find is here".to_string();
+    let content = lines.join("\n");
+    let start = content
+        .find("result we need")
+        .expect("search match should be in content");
+    let match_range = start..start + "result we need".len();
+    (content, match_range)
+}
+
+fn assert_search_match_centered(
+    view: &gpui_kit::Entity<DocumentEditorView>,
+    match_range: &std::ops::Range<usize>,
+    cx: &mut gpui_kit::VisualTestContext,
+) {
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(crate::SOURCE_NAVIGATION_LAYOUT_DELAY);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let (selected_range, match_bounds, source_bounds, line_height) =
+        view.read_with(cx, |editor, cx| {
+            let input = editor.editor.read(cx);
+            (
+                input.selected_range(),
+                input
+                    .range_to_bounds(match_range)
+                    .expect("search match should be visible after navigation"),
+                editor
+                    .analysis
+                    .source_bounds
+                    .expect("source viewport should be laid out"),
+                input
+                    .line_height()
+                    .expect("editor line height should be known"),
+            )
+        });
+    let match_center = match_bounds.origin.y + match_bounds.size.height / 2.;
+    let viewport_center = source_bounds.origin.y + source_bounds.size.height / 2.;
+
+    assert_eq!(&selected_range, match_range);
+    assert!(
+        (match_center - viewport_center).abs() <= line_height,
+        "search match should be centered in the source viewport: match={match_center:?}, viewport={viewport_center:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -93,6 +235,62 @@ fn source_context_menu_does_not_reenter_input_state(cx: &mut gpui_kit::TestAppCo
             gpui_kit::point(gpui_kit::px(100.), gpui_kit::px(100.)),
             gpui_kit::MouseButton::Right,
             gpui_kit::Modifiers::default(),
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn source_scroll_guard_preserves_mouse_caret_and_selection(cx: &mut gpui_kit::TestAppContext) {
+    let content = "First line\nClick target here\nLast line";
+    let target_start = content
+        .find("target")
+        .expect("pointer target should exist in source text");
+    let target_end = target_start + "target".len();
+
+    with_vim_editor(cx, content, |view, cx| {
+        cx.update(|window, cx| {
+            AppSettings::set_editor_vim_mode(false, cx);
+            view.update(cx, |editor, cx| editor.sync_vim_setting(window, cx));
+            let _ = window.draw(cx);
+        });
+
+        let (first_character, last_character) = view.read_with(cx, |editor, cx| {
+            let editor = editor.editor.read(cx);
+            (
+                editor
+                    .range_to_bounds(&(target_start..target_start + 1))
+                    .expect("first target character should be laid out"),
+                editor
+                    .range_to_bounds(&(target_end - 1..target_end))
+                    .expect("last target character should be laid out"),
+            )
+        });
+
+        let navigation_generation =
+            view.read_with(cx, |editor, _| editor.analysis.source_navigation_generation);
+        cx.simulate_click(first_character.center(), Default::default());
+        assert_ne!(
+            view.read_with(cx, |editor, _| editor.analysis.source_navigation_generation),
+            navigation_generation,
+            "source pointer input should cancel pending search alignment"
+        );
+        let cursor = view.read_with(cx, |editor, cx| editor.editor.read(cx).cursor());
+        assert!(
+            (target_start..=target_start + 1).contains(&cursor),
+            "clicking source text should place the caret on the clicked character: {cursor}"
+        );
+
+        cx.simulate_click(
+            last_character.center(),
+            gpui_kit::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        let selection = view.read_with(cx, |editor, cx| editor.editor.read(cx).selected_range());
+        assert!(
+            selection.start >= target_start && selection.end <= target_end && !selection.is_empty(),
+            "shift-clicking source text should extend the selection: {selection:?}"
         );
     });
 }
@@ -149,6 +347,277 @@ fn workspace_search_navigation_selects_the_utf8_match_in_source_mode(
         assert_eq!(
             vim_test_value(&view, cx),
             "東京 🧭\n\nWhatX the user asked for"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_search_navigation_centers_the_selected_match(cx: &mut gpui_kit::TestAppContext) {
+    let (content, match_range) = search_navigation_fixture();
+
+    with_vim_editor(cx, &content, |view, cx| {
+        cx.update(|window, cx| {
+            view.update(cx, |editor, cx| {
+                editor.navigate_to_range(match_range.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert_search_match_centered(&view, &match_range, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_storage_search_result_selects_and_centers_full_formatted_heading_match(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    const QUERY: &str = "AND PartialEq, Eq WHERE appropriate";
+    const EXPECTED_MATCH: &str = "and `PartialEq, Eq` where appropriate";
+
+    with_vim_editor_search_result(cx, FORMATTED_SEARCH_FIXTURE, QUERY, |view, result, cx| {
+        let (start, end) = result
+            .match_range
+            .expect("formatted heading search should return a source range");
+        let match_range = start..end;
+        assert_eq!(
+            &FORMATTED_SEARCH_FIXTURE[match_range.clone()],
+            EXPECTED_MATCH,
+            "storage must report the entire source phrase, including punctuation and case"
+        );
+
+        cx.update(|window, cx| {
+            view.update(cx, |editor, cx| {
+                editor.navigate_to_range(match_range.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert_search_match_centered(&view, &match_range, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_search_navigation_survives_note_loading(cx: &mut gpui_kit::TestAppContext) {
+    let (content, match_range) = search_navigation_fixture();
+
+    with_vim_editor_navigating_while_loading(cx, &content, match_range.clone(), |view, cx| {
+        assert_search_match_centered(&view, &match_range, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_search_navigation_retries_when_source_layout_is_missing(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (content, match_range) = search_navigation_fixture();
+
+    with_vim_editor(cx, &content, |view, cx| {
+        cx.update(|window, cx| {
+            view.update(cx, |editor, cx| {
+                editor.analysis.source_bounds = None;
+                editor.navigate_to_range(match_range.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |editor, _| editor.analysis.source_bounds = None);
+        });
+        cx.executor()
+            .advance_clock(crate::SOURCE_NAVIGATION_LAYOUT_DELAY);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_search_match_centered(&view, &match_range, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_search_navigation_waits_for_fresh_layout_after_preview_resize(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (content, match_range) = search_navigation_fixture();
+
+    with_vim_editor(cx, &content, |view, cx| {
+        cx.update(|window, cx| {
+            view.update(cx, |editor, cx| {
+                editor.set_mode(EditorMode::Preview, window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(720.), gpui_kit::px(540.)));
+        cx.update(|window, cx| {
+            view.update(cx, |editor, cx| {
+                editor.navigate_to_range(match_range.clone(), window, cx);
+                assert!(
+                    editor.analysis.source_bounds.is_none(),
+                    "navigation from Preview should discard stale source geometry"
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        for _ in 0..4 {
+            cx.executor()
+                .advance_clock(crate::SOURCE_NAVIGATION_LAYOUT_DELAY);
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+
+        assert_search_match_centered(&view, &match_range, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_search_navigation_respects_user_scroll(cx: &mut gpui_kit::TestAppContext) {
+    let (content, match_range) = search_navigation_fixture();
+
+    with_vim_editor(cx, &content, |view, cx| {
+        cx.update(|window, cx| {
+            view.update(cx, |editor, cx| {
+                editor.navigate_to_range(match_range.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        let (source_bounds, before_scroll, generation) = view.read_with(cx, |editor, cx| {
+            (
+                editor
+                    .analysis
+                    .source_bounds
+                    .expect("source viewport should be laid out"),
+                editor.editor.read(cx).scroll_offset().y,
+                editor.analysis.source_navigation_generation,
+            )
+        });
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: gpui_kit::point(
+                source_bounds.origin.x + source_bounds.size.width / 2.,
+                source_bounds.origin.y + source_bounds.size.height / 2.,
+            ),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                gpui_kit::px(0.),
+                gpui_kit::px(-180.),
+            )),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+
+        let (after_scroll, generation_after_scroll) = view.read_with(cx, |editor, cx| {
+            (
+                editor.editor.read(cx).scroll_offset().y,
+                editor.analysis.source_navigation_generation,
+            )
+        });
+        assert_ne!(
+            after_scroll, before_scroll,
+            "wheel input should scroll the source"
+        );
+        assert_ne!(generation_after_scroll, generation);
+
+        cx.executor()
+            .advance_clock(crate::SOURCE_NAVIGATION_LAYOUT_DELAY);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let final_scroll =
+            view.read_with(cx, |editor, cx| editor.editor.read(cx).scroll_offset().y);
+
+        assert_eq!(
+            final_scroll, after_scroll,
+            "delayed centering must not undo scrolling"
+        );
+
+        cx.update(|window, cx| {
+            view.update(cx, |editor, cx| {
+                editor.navigate_to_range(match_range.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        let (source_bounds, generation) = view.read_with(cx, |editor, _| {
+            (
+                editor
+                    .analysis
+                    .source_bounds
+                    .expect("source viewport should be laid out"),
+                editor.analysis.source_navigation_generation,
+            )
+        });
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: gpui_kit::point(
+                source_bounds.origin.x + source_bounds.size.width / 2.,
+                source_bounds.origin.y + source_bounds.size.height / 2.,
+            ),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                gpui_kit::px(220.),
+                gpui_kit::px(-80.),
+            )),
+            ..Default::default()
+        });
+
+        let (after_diagonal_scroll, diagonal_generation) = view.read_with(cx, |editor, cx| {
+            (
+                editor.editor.read(cx).scroll_offset().y,
+                editor.analysis.source_navigation_generation,
+            )
+        });
+        assert_ne!(
+            diagonal_generation, generation,
+            "horizontal-dominant wheel input should cancel pending search alignment"
+        );
+
+        cx.executor()
+            .advance_clock(crate::SOURCE_NAVIGATION_LAYOUT_DELAY);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let final_diagonal_scroll =
+            view.read_with(cx, |editor, cx| editor.editor.read(cx).scroll_offset().y);
+        assert_eq!(
+            final_diagonal_scroll, after_diagonal_scroll,
+            "delayed centering must not move the source after horizontal-dominant wheel input"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_search_navigation_respects_pointer_input(cx: &mut gpui_kit::TestAppContext) {
+    let (content, match_range) = search_navigation_fixture();
+
+    with_vim_editor(cx, &content, |view, cx| {
+        cx.update(|window, cx| {
+            view.update(cx, |editor, cx| {
+                editor.navigate_to_range(match_range.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        let (bounds, generation) = view.read_with(cx, |editor, _| {
+            (
+                editor
+                    .analysis
+                    .source_bounds
+                    .expect("source viewport should be laid out"),
+                editor.analysis.source_navigation_generation,
+            )
+        });
+        cx.simulate_mouse_down(
+            gpui_kit::point(
+                bounds.origin.x + bounds.size.width - gpui_kit::px(4.),
+                bounds.origin.y + bounds.size.height / 2.,
+            ),
+            gpui_kit::MouseButton::Left,
+            Default::default(),
+        );
+        assert_ne!(
+            view.read_with(cx, |editor, _| editor.analysis.source_navigation_generation),
+            generation,
+            "source pointer input must cancel delayed search centering"
         );
     });
 }
@@ -802,7 +1271,7 @@ fn modal_focus_edits_history_clipboard_search_and_live_settings(cx: &mut gpui_ki
             .as_nanos()
     ));
     let mut editor_view = None;
-    let window = cx.update(|cx| {
+    cx.update(|cx| {
         cx.set_global(gpui_kit::component::Theme::default());
         gpui_kit::init(cx);
         cx.set_global(AppSettings::load(settings_dir));
@@ -810,12 +1279,11 @@ fn modal_focus_edits_history_clipboard_search_and_live_settings(cx: &mut gpui_ki
         AppSettings::set_editor_status_line_visible(false, cx);
         cx.bind_keys(crate::action::vim_key_bindings());
         cx.set_global(AppRuntime::new(Arc::new(db), PathBuf::new()));
-        cx.open_window(Default::default(), |window, cx| {
-            let view = DocumentEditorView::view(note_id, window, cx);
-            editor_view = Some(view.clone());
-            cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-        })
-        .expect("Vim test window should open")
+    });
+    let window = cx.add_window(|window, cx| {
+        let view = DocumentEditorView::view(note_id, window, cx);
+        editor_view = Some(view.clone());
+        gpui_kit::component::Root::new(view, window, cx)
     });
     let view = editor_view.expect("document editor should exist");
     let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);

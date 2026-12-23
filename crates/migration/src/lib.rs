@@ -32,6 +32,7 @@ mod m20260908_000029_recurring_tasks;
 mod m20260909_000030_entry_lifecycle_and_schedule;
 mod m20260924_000031_calendar_reminders;
 mod m20260927_000032_external_file_base_content;
+mod m20260929_000033_search_index_revision;
 
 pub struct Migrator;
 
@@ -71,6 +72,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260909_000030_entry_lifecycle_and_schedule::Migration),
             Box::new(m20260924_000031_calendar_reminders::Migration),
             Box::new(m20260927_000032_external_file_base_content::Migration),
+            Box::new(m20260929_000033_search_index_revision::Migration),
         ]
     }
 }

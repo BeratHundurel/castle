@@ -17,6 +17,12 @@ mod state;
 mod view;
 mod vim;
 
+#[cfg(test)]
+#[path = "tests/navigation.rs"]
+mod navigation_tests;
+
+use gpui_kit::component::input::language_config::LanguageConfig;
+use gpui_kit::component::input::{AutoClosingPair, SyntaxContext, set_language_config};
 use gpui_kit::component::{
     Theme,
     highlighter::Language,
@@ -47,8 +53,8 @@ pub use workspace::DocumentKind;
 
 const DOCUMENT_ANALYSIS_DELAY: Duration = Duration::from_millis(180);
 const VIEW_LAYOUT_REFRESH_DELAY: Duration = Duration::from_millis(100);
-const OUTLINE_SCROLL_LAYOUT_DELAY: Duration = Duration::from_millis(16);
-const OUTLINE_SCROLL_ATTEMPTS: usize = 4;
+const SOURCE_NAVIGATION_LAYOUT_DELAY: Duration = Duration::from_millis(16);
+const SOURCE_NAVIGATION_ATTEMPTS: usize = 60;
 const OUTLINE_TRANSITION_DURATION: Duration = Duration::from_millis(160);
 const OUTLINE_SOURCE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(1_400);
 const OUTLINE_DEFAULT_WIDTH: Pixels = px(224.);
@@ -58,6 +64,33 @@ const EDITOR_MIN_WIDTH_WITH_OUTLINE: Pixels = px(360.);
 const OUTLINE_INDENT_STEP: Pixels = px(8.);
 const TYPEWRITER_SCROLL_MARGIN_LINES: usize = usize::MAX;
 const FOCUS_MODE_FADE: f32 = 0.72;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlignmentResult {
+    Aligned,
+    Retry,
+    Cancelled,
+}
+
+pub fn init(cx: &mut App) {
+    set_language_config("text", LanguageConfig::default(), cx);
+
+    let markdown_config = LanguageConfig::default();
+    let mut auto_closing_pairs = markdown_config
+        .auto_closing_pairs
+        .clone()
+        .unwrap_or_default();
+
+    auto_closing_pairs.push(
+        AutoClosingPair::new("`", "`").not_in([SyntaxContext::String, SyntaxContext::Comment]),
+    );
+
+    set_language_config(
+        "markdown",
+        markdown_config.auto_closing_pairs(auto_closing_pairs),
+        cx,
+    );
+}
 
 pub struct DocumentEditorView {
     note_id: u32,
@@ -140,13 +173,16 @@ impl DocumentEditorView {
         let focus_decorations = editor.update(cx, |editor, cx| {
             editor.create_decorations_collection(Vec::new(), cx)
         });
+
         let preview_list_state =
             gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, gpui_kit::px(2_048.))
                 .measure_all();
+
         let preview_blocks_state = cx.new(|cx| TextViewState::markdown("", cx));
         let preview_blocks_list = preview_blocks_state.read(cx).list_state().clone();
         let split_view = cx.entity().downgrade();
         let split_sync = split_sync::SplitSyncState::default();
+
         preview_list_state.set_scroll_handler({
             let split_view = split_view.clone();
             let wheel_direction = split_sync.preview_wheel_direction.clone();
@@ -158,6 +194,7 @@ impl DocumentEditorView {
                 });
             }
         });
+
         preview_blocks_list.set_scroll_handler({
             let split_view = split_view.clone();
             let preview_blocks_list = preview_blocks_list.clone();
@@ -205,6 +242,7 @@ impl DocumentEditorView {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     if !this.persistence.suppress_editor_events {
+                        this.invalidate_source_navigation_alignment();
                         this.update_from_editor(cx);
                     }
                 }
@@ -271,6 +309,7 @@ impl DocumentEditorView {
                 outline_transition_epoch: 0,
                 outline_selected: None,
                 outline_navigation_generation: 0,
+                source_navigation_generation: 0,
                 outline_source_highlight: None,
                 outline_source_highlight_task: None,
                 source_bounds_mode: None,
@@ -460,20 +499,41 @@ impl DocumentEditorView {
         if self.mode == EditorMode::Preview {
             self.set_mode(EditorMode::Source, window, cx);
         }
-        self.editor.update(cx, |editor, cx| {
+        let selected_range = self.editor.update(cx, |editor, cx| {
             let start = range.start.min(editor.text().len());
             let end = range.end.min(editor.text().len()).max(start);
             let position = editor.text().offset_to_position(start);
             editor.set_cursor_position(position, window, cx);
             editor.set_selected_range(start..end, cx);
+            editor.selected_range()
         });
         self.focus_source_mode(window, cx);
+        let navigation_generation = self.advance_source_navigation_generation();
+        self.align_source_position_after_layout(
+            navigation_generation,
+            selected_range.start,
+            selected_range,
+            cx,
+        );
+    }
+
+    fn advance_source_navigation_generation(&mut self) -> u64 {
+        self.analysis.source_navigation_generation =
+            self.analysis.source_navigation_generation.saturating_add(1);
+        self.analysis.source_navigation_generation
+    }
+
+    fn invalidate_source_navigation_alignment(&mut self) {
+        self.advance_source_navigation_generation();
     }
 
     fn set_mode(&mut self, mode: EditorMode, window: &mut Window, cx: &mut Context<Self>) {
         if self.kind != DocumentKind::Markdown {
             return;
         }
+        self.invalidate_source_navigation_alignment();
+        self.analysis.source_bounds = None;
+        self.analysis.source_bounds_mode = None;
         self.mode = mode;
         if mode.shows_preview() {
             self.reset_vim_command();
@@ -492,6 +552,9 @@ impl DocumentEditorView {
         if self.kind != DocumentKind::Markdown {
             return;
         }
+        self.invalidate_source_navigation_alignment();
+        self.analysis.source_bounds = None;
+        self.analysis.source_bounds_mode = None;
         self.mode = match self.mode {
             EditorMode::Source => EditorMode::Preview,
             EditorMode::Split => EditorMode::Source,
@@ -762,7 +825,8 @@ impl DocumentEditorView {
             .analysis
             .outline_navigation_generation
             .saturating_add(1);
-        let navigation_generation = self.analysis.outline_navigation_generation;
+        let highlight_generation = self.analysis.outline_navigation_generation;
+        let navigation_generation = self.advance_source_navigation_generation();
         match self.mode {
             EditorMode::Source | EditorMode::Split => {
                 let source_bounds = self.analysis.source_bounds;
@@ -782,9 +846,14 @@ impl DocumentEditorView {
                     }
                     centers_at_document_start
                 });
-                self.show_outline_source_highlight(item.source_offset, navigation_generation, cx);
+                self.show_outline_source_highlight(item.source_offset, highlight_generation, cx);
                 if !centered_at_document_start {
-                    self.align_source_heading_after_layout(navigation_generation, cx);
+                    self.align_source_position_after_layout(
+                        navigation_generation,
+                        item.source_offset,
+                        item.source_offset..item.source_offset,
+                        cx,
+                    );
                 }
                 if self.mode == EditorMode::Split
                     && let Some(section) = item.preview_section_index
@@ -990,60 +1059,75 @@ impl DocumentEditorView {
         self.analysis.request.set_task(task);
     }
 
-    fn align_source_heading_after_layout(
+    fn align_source_position_after_layout(
         &self,
         navigation_generation: u64,
+        source_offset: usize,
+        expected_selection: Range<usize>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            for _ in 0..OUTLINE_SCROLL_ATTEMPTS {
+            for _ in 0..SOURCE_NAVIGATION_ATTEMPTS {
                 cx.background_executor()
-                    .timer(OUTLINE_SCROLL_LAYOUT_DELAY)
+                    .timer(SOURCE_NAVIGATION_LAYOUT_DELAY)
                     .await;
 
                 let aligned = this
                     .update(cx, |this, cx| {
-                        if this.analysis.outline_navigation_generation != navigation_generation {
-                            return true;
+                        if this.analysis.source_navigation_generation != navigation_generation {
+                            return AlignmentResult::Cancelled;
                         }
 
-                        let Some(source_bounds) = this.analysis.source_bounds else {
-                            return false;
+                        let Some(source_bounds) = this.analysis.source_bounds.filter(|_| {
+                            this.analysis.source_bounds_mode == Some(this.mode)
+                                && this.mode.shows_source()
+                        }) else {
+                            return AlignmentResult::Retry;
                         };
 
                         this.editor.update(cx, |editor, cx| {
-                            let cursor = editor.cursor();
-                            let cursor_row = editor.text().offset_to_point(cursor).row;
-                            if !row_is_in_visible_layout(editor.visible_row_range(), cursor_row) {
-                                return false;
+                            if editor.selected_range() != expected_selection {
+                                return AlignmentResult::Cancelled;
                             }
-                            let Some(cursor_bounds) = editor.range_to_bounds(&(cursor..cursor))
+                            let offset = source_offset.min(editor.text().len());
+                            let row = editor.text().offset_to_point(offset).row;
+                            if !row_is_in_visible_layout(editor.visible_row_range(), row) {
+                                editor.set_selected_range(expected_selection.clone(), cx);
+                                return AlignmentResult::Retry;
+                            }
+                            let Some(target_bounds) = editor.range_to_bounds(&(offset..offset))
                             else {
-                                return false;
+                                editor.set_selected_range(expected_selection.clone(), cx);
+                                return AlignmentResult::Retry;
                             };
 
                             let current = editor.scroll_offset();
-                            let cursor_offset = cursor_bounds.origin.y
+                            let target_offset = target_bounds.origin.y
+                                + target_bounds.size.height / 2.
                                 - source_bounds.origin.y
                                 - source_bounds.size.height / 2.;
                             editor
-                                .set_scroll_offset(point(current.x, current.y - cursor_offset), cx);
-                            true
+                                .set_scroll_offset(point(current.x, current.y - target_offset), cx);
+                            AlignmentResult::Aligned
                         })
                     })
-                    .unwrap_or(true);
+                    .unwrap_or(AlignmentResult::Cancelled);
 
-                if aligned {
-                    cx.background_executor()
-                        .timer(OUTLINE_SCROLL_LAYOUT_DELAY)
-                        .await;
-                    this.update(cx, |this, cx| {
-                        if this.analysis.outline_navigation_generation == navigation_generation {
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                    return;
+                match aligned {
+                    AlignmentResult::Cancelled => return,
+                    AlignmentResult::Aligned => {
+                        cx.background_executor()
+                            .timer(SOURCE_NAVIGATION_LAYOUT_DELAY)
+                            .await;
+                        this.update(cx, |this, cx| {
+                            if this.analysis.source_navigation_generation == navigation_generation {
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                        return;
+                    }
+                    AlignmentResult::Retry => {}
                 }
             }
         })
@@ -1163,13 +1247,12 @@ fn focused_paragraph_range(text: &Rope, selection: Range<usize>) -> Range<usize>
 mod tests {
     use super::{
         DocumentEditorView, DocumentKind, DocumentOutline, JsonOutline,
-        OUTLINE_SCROLL_LAYOUT_DELAY, SaveState, analysis_is_current, analyze_document,
+        SOURCE_NAVIGATION_LAYOUT_DELAY, SaveState, analysis_is_current, analyze_document,
         changed_document_kind, document_language, focused_paragraph_range,
         row_is_in_visible_layout, source_row_centers_at_document_start,
     };
     use crate::document_state::EditorMode;
     use entity::note;
-    use gpui_kit::AppContext as _;
     use gpui_kit::component::highlighter::Language;
     use gpui_kit::component::input::RopeExt as _;
     use migration::{Migrator, MigratorTrait};
@@ -1215,17 +1298,16 @@ mod tests {
             .expect("managed storage test database should initialize");
         let db = Arc::new(db);
         let mut editor_view = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(directory.path()));
             cx.set_global(AppRuntime::new(db.clone(), directory.path().to_path_buf()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = DocumentEditorView::view(note_id, window, cx);
-                editor_view = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("managed storage test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = DocumentEditorView::view(note_id, window, cx);
+            editor_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let view = editor_view.expect("document editor should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
@@ -1314,17 +1396,16 @@ mod tests {
             .expect("autosave test note should be created");
         let db = Arc::new(db);
         let mut editor_view = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(directory.path()));
             cx.set_global(AppRuntime::new(db.clone(), directory.path().to_path_buf()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = DocumentEditorView::view(note_id, window, cx);
-                editor_view = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("autosave test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = DocumentEditorView::view(note_id, window, cx);
+            editor_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let view = editor_view.expect("document editor should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
@@ -1401,17 +1482,16 @@ mod tests {
             .expect("autosave delay test note should be created");
         let db = Arc::new(db);
         let mut editor_view = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(directory.path()));
             cx.set_global(AppRuntime::new(db.clone(), directory.path().to_path_buf()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = DocumentEditorView::view(note_id, window, cx);
-                editor_view = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("autosave delay test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = DocumentEditorView::view(note_id, window, cx);
+            editor_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let view = editor_view.expect("document editor should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
@@ -1499,17 +1579,16 @@ mod tests {
                 .as_nanos()
         ));
         let mut editor_view = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(settings_dir));
             cx.set_global(AppRuntime::new(Arc::new(db), PathBuf::new()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = DocumentEditorView::view(note_id, window, cx);
-                editor_view = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("analysis test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = DocumentEditorView::view(note_id, window, cx);
+            editor_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let view = editor_view.expect("document editor should exist");
         let _window = window;
@@ -1736,17 +1815,16 @@ mod tests {
         let settings_dir =
             std::env::temp_dir().join(format!("castle-outline-navigation-{}", std::process::id()));
         let mut editor_view = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(settings_dir));
             cx.set_global(AppRuntime::new(Arc::new(db), PathBuf::new()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = DocumentEditorView::view(note_id, window, cx);
-                editor_view = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("outline test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = DocumentEditorView::view(note_id, window, cx);
+            editor_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let view = editor_view.expect("document editor should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
@@ -1794,7 +1872,7 @@ mod tests {
         let first_frame_offset =
             view.read_with(&cx, |editor, cx| editor.editor.read(cx).scroll_offset().y);
 
-        cx.executor().advance_clock(OUTLINE_SCROLL_LAYOUT_DELAY);
+        cx.executor().advance_clock(SOURCE_NAVIGATION_LAYOUT_DELAY);
         cx.run_until_parked();
         let centered_offset =
             view.read_with(&cx, |editor, cx| editor.editor.read(cx).scroll_offset().y);
@@ -1835,17 +1913,16 @@ mod tests {
             })
             .expect("kind round trip database should initialize");
         let mut editor_view = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(directory.path()));
             cx.set_global(AppRuntime::new(Arc::new(db), PathBuf::new()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = DocumentEditorView::view(note_id, window, cx);
-                editor_view = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("kind round trip window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = DocumentEditorView::view(note_id, window, cx);
+            editor_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let view = editor_view.expect("document editor should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
@@ -1933,17 +2010,16 @@ mod tests {
         let settings_dir =
             std::env::temp_dir().join(format!("castle-split-sync-{}", std::process::id()));
         let mut editor_view = None;
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppSettings::load(settings_dir));
             cx.set_global(AppRuntime::new(Arc::new(db), PathBuf::new()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = DocumentEditorView::view(note_id, window, cx);
-                editor_view = Some(view.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-            })
-            .expect("split sync test window should open")
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = DocumentEditorView::view(note_id, window, cx);
+            editor_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
         });
         let view = editor_view.expect("document editor should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
@@ -2006,7 +2082,7 @@ mod tests {
             editor.analysis.preview_list_state.viewport_bounds()
         });
         for _ in 0..10 {
-            cx.simulate_event(gpui_kit::ScrollWheelEvent {
+            cx.simulate_event(gpui_kit::ScrollEvent {
                 position: top_viewport.center(),
                 delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                     gpui_kit::px(0.),
@@ -2165,7 +2241,7 @@ mod tests {
         });
         let source_before_preview_wheel =
             source_editor.read_with(&cx, |input, _| input.scroll_offset().y);
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: viewport.center(),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -2244,7 +2320,7 @@ mod tests {
         let mut previous_source_scroll =
             source_editor.read_with(&cx, |input, _| input.scroll_offset().y.as_f32());
         for _ in 0..8 {
-            cx.simulate_event(gpui_kit::ScrollWheelEvent {
+            cx.simulate_event(gpui_kit::ScrollEvent {
                 position: viewport.center(),
                 delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                     gpui_kit::px(0.),
@@ -2271,7 +2347,7 @@ mod tests {
         }
         let source_before_upward_scroll = previous_source_scroll;
         for _ in 0..8 {
-            cx.simulate_event(gpui_kit::ScrollWheelEvent {
+            cx.simulate_event(gpui_kit::ScrollEvent {
                 position: viewport.center(),
                 delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                     gpui_kit::px(0.),
@@ -2310,7 +2386,7 @@ mod tests {
             if remaining <= 80.0 {
                 break;
             }
-            cx.simulate_event(gpui_kit::ScrollWheelEvent {
+            cx.simulate_event(gpui_kit::ScrollEvent {
                 position: viewport.center(),
                 delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                     gpui_kit::px(0.),
@@ -2332,7 +2408,7 @@ mod tests {
         for _ in 0..20 {
             let previous =
                 source_editor.read_with(&cx, |input, _| input.scroll_offset().y.as_f32());
-            cx.simulate_event(gpui_kit::ScrollWheelEvent {
+            cx.simulate_event(gpui_kit::ScrollEvent {
                 position: viewport.center(),
                 delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                     gpui_kit::px(0.),
@@ -2376,7 +2452,7 @@ mod tests {
             if stable_bottom_steps >= 12 {
                 break;
             }
-            cx.simulate_event(gpui_kit::ScrollWheelEvent {
+            cx.simulate_event(gpui_kit::ScrollEvent {
                 position: viewport.center(),
                 delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                     gpui_kit::px(0.),
@@ -2449,7 +2525,7 @@ mod tests {
         let source_before_clamped_wheel =
             source_editor.read_with(&cx, |input, _| input.scroll_offset().y);
         for _ in 0..10 {
-            cx.simulate_event(gpui_kit::ScrollWheelEvent {
+            cx.simulate_event(gpui_kit::ScrollEvent {
                 position: viewport.center(),
                 delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                     gpui_kit::px(0.),
@@ -2491,7 +2567,7 @@ mod tests {
             displaced_source > source_before_clamped_wheel + gpui_kit::px(100.),
             "test must leave source behind while preview stays at its bottom"
         );
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: viewport.center(),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -2507,7 +2583,7 @@ mod tests {
         );
         let source_before_leaving_bottom =
             source_editor.read_with(&cx, |input, _| input.scroll_offset().y.as_f32());
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: viewport.center(),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),
@@ -2525,7 +2601,7 @@ mod tests {
             let mut previous =
                 source_editor.read_with(&cx, |input, _| input.scroll_offset().y.as_f32());
             for _ in 0..20 {
-                cx.simulate_event(gpui_kit::ScrollWheelEvent {
+                cx.simulate_event(gpui_kit::ScrollEvent {
                     position: viewport.center(),
                     delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                         gpui_kit::px(0.),
@@ -2546,7 +2622,7 @@ mod tests {
                 previous = current;
             }
         }
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position: viewport.center(),
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
                 gpui_kit::px(0.),

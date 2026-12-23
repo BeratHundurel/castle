@@ -455,18 +455,19 @@ mod tests {
             .expect("board restore setup should succeed");
 
         let db = AppRuntime::new(Arc::new(db), PathBuf::new());
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(db);
-            cx.open_window(Default::default(), |window, cx| {
-                let view = super::BoardView::view(window, cx);
-                view.update(cx, |board, cx| board.load_board(request.id, cx));
-                view
-            })
-            .expect("board test window should open")
         });
-        let view = window.root(cx).expect("board view should exist");
+        let mut board_view = None;
+        cx.add_window(|window, cx| {
+            let view = super::BoardView::view(window, cx);
+            view.update(cx, |board, cx| board.load_board(request.id, cx));
+            board_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = board_view.expect("board view should exist");
 
         for _ in 0..100 {
             cx.run_until_parked();
@@ -537,19 +538,20 @@ mod tests {
         let app_db = AppRuntime::new(db.clone(), PathBuf::new());
         let board_services = crate::BoardServices::new();
         let position_persistence = board_services.layout_persistence();
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(app_db);
             cx.set_global(board_services);
-            cx.open_window(Default::default(), |window, cx| {
-                let view = super::BoardView::view(window, cx);
-                view.update(cx, |board, cx| board.load_board(board_id, cx));
-                view
-            })
-            .expect("board test window should open")
         });
-        let view = window.root(cx).expect("board view should exist");
+        let mut board_view = None;
+        cx.add_window(|window, cx| {
+            let view = super::BoardView::view(window, cx);
+            view.update(cx, |board, cx| board.load_board(board_id, cx));
+            board_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = board_view.expect("board view should exist");
         for _ in 0..100 {
             cx.run_until_parked();
             if view.read_with(cx, |board, _| board.data.lists.len() == 2) {
@@ -871,18 +873,19 @@ mod tests {
             })
             .expect("rendered drag setup should succeed");
 
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
             gpui_kit::init(cx);
             cx.set_global(AppRuntime::new(db, PathBuf::new()));
-            cx.open_window(Default::default(), |window, cx| {
-                let view = super::BoardView::view(window, cx);
-                view.update(cx, |board, cx| board.load_board(board_id, cx));
-                view
-            })
-            .expect("board drag test window should open")
         });
-        let view = window.root(cx).expect("board view should exist");
+        let mut board_view = None;
+        let window = cx.add_window(|window, cx| {
+            let view = super::BoardView::view(window, cx);
+            view.update(cx, |board, cx| board.load_board(board_id, cx));
+            board_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = board_view.expect("board view should exist");
         let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
 
         for _ in 0..100 {

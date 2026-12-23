@@ -87,10 +87,7 @@ impl DocumentEditorView {
                             .bg(cx.theme().accent.opacity(0.35))
                             .child(self.kind.label()),
                     )
-                    .children(
-                        (self.kind == DocumentKind::Markdown)
-                            .then(|| self.render_mode_switcher(cx)),
-                    )
+                    .child(self.render_mode_export_controls(cx))
                     .child(
                         Button::new("toggle-focus-mode")
                             .icon(IconName::Frame)
@@ -172,7 +169,7 @@ impl DocumentEditorView {
             .into_any_element()
     }
 
-    fn render_mode_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_mode_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.mode;
 
         h_flex()

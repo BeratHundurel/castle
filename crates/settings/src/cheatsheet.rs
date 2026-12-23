@@ -9,7 +9,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, div, rems,
+    IntoElement, OperatingSystem, ParentElement as _, Render, SharedString, Styled as _, Window,
+    div, rems,
 };
 
 use crate::{ShortcutReference, shortcuts::shortcut_context_name};
@@ -36,6 +37,7 @@ impl CheatsheetView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
+        let os = cx.platform_info().os;
         cx.new(|cx| {
             let search = cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Search commands, contexts, or keys…")
@@ -48,7 +50,7 @@ impl CheatsheetView {
             .detach();
             Self {
                 search,
-                groups: shortcut_groups(shortcuts),
+                groups: shortcut_groups(shortcuts, os),
             }
         })
     }
@@ -190,13 +192,13 @@ impl ShortcutEntry {
     }
 }
 
-fn shortcut_groups(shortcuts: Vec<ShortcutReference>) -> Vec<ShortcutGroup> {
+fn shortcut_groups(shortcuts: Vec<ShortcutReference>, os: OperatingSystem) -> Vec<ShortcutGroup> {
     let mut groups = BTreeMap::<SharedString, Vec<ShortcutEntry>>::new();
     for shortcut in shortcuts {
         let keys = shortcut
             .keystrokes
             .iter()
-            .map(|stroke| format!("{} {}", Kbd::format(stroke), stroke.unparse()))
+            .map(|stroke| format!("{} {}", Kbd::format(stroke), stroke.unparse(os)))
             .collect::<Vec<_>>()
             .join(" ");
         let search_text = format!(
@@ -232,7 +234,7 @@ fn shortcut_groups(shortcuts: Vec<ShortcutReference>) -> Vec<ShortcutGroup> {
 mod tests {
     use super::{CheatsheetView, shortcut_groups};
     use crate::ShortcutReference;
-    use gpui_kit::{Focusable as _, Keystroke, TestAppContext, px, size};
+    use gpui_kit::{Focusable as _, Keystroke, OperatingSystem, TestAppContext, px, size};
 
     fn shortcuts() -> Vec<ShortcutReference> {
         vec![
@@ -251,7 +253,7 @@ mod tests {
 
     #[test]
     fn cheatsheet_search_matches_commands_contexts_and_keys() {
-        let groups = shortcut_groups(shortcuts());
+        let groups = shortcut_groups(shortcuts(), OperatingSystem::Windows);
         assert_eq!(groups[0].title, "Application");
         assert_eq!(groups[1].title, "Markdown Source");
         assert!(groups[0].entries[0].matches("cheatsheet f1"));
@@ -260,7 +262,7 @@ mod tests {
         assert!(groups[1].entries[0].matches("ctrl-b"));
         assert!(groups[1].entries[0].matches(""));
         assert!(!groups[1].entries[0].matches("bold f1"));
-        assert!(shortcut_groups(Vec::new()).is_empty());
+        assert!(shortcut_groups(Vec::new(), OperatingSystem::Windows).is_empty());
     }
 
     #[gpui_kit::test]

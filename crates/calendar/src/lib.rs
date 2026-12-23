@@ -464,7 +464,9 @@ impl CalendarWorkspace {
                 &due_picker,
                 window,
                 move |this, _, event: &DatePickerEvent, _, cx| {
-                    if matches!(event, DatePickerEvent::Change(Date::Single(_))) {
+                    if let DatePickerEvent::Change(value) = event
+                        && matches!(value.date(), Date::Single(_))
+                    {
                         if let Some(draft) = this.drafts.get_mut(&entry_id) {
                             draft.error = None;
                         }
@@ -930,15 +932,15 @@ fn calendar_entry_lifecycle_label(state: EntryLifecycleState) -> &'static str {
     }
 }
 
-fn parse_calendar_date(value: Option<&str>) -> Option<NaiveDate> {
-    value
-        .filter(|value| !value.is_empty())
-        .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
+fn parse_calendar_date(value: Option<&str>) -> Option<jiff::civil::Date> {
+    CalendarDate::parse(value?).ok()?.to_picker_date()
 }
 
 fn date_picker_option(picker: &DatePickerState) -> Option<String> {
     match picker.date() {
-        Date::Single(Some(date)) => Some(date.format("%Y-%m-%d").to_string()),
+        Date::Single(Some(date)) => {
+            CalendarDate::from_picker_date(date).map(|date| date.to_string())
+        }
         Date::Single(None) | Date::Range(_, _) => None,
     }
 }

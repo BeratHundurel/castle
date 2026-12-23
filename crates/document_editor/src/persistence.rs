@@ -22,7 +22,16 @@ use super::{
 };
 use settings::AppSettings;
 
+pub(super) fn auto_save_request_is_current(request_epoch: u64, current_epoch: u64) -> bool {
+    request_epoch == current_epoch
+}
+
 impl DocumentEditorView {
+    pub(super) fn invalidate_auto_save(&mut self) {
+        self.persistence.auto_save_epoch = self.persistence.auto_save_epoch.saturating_add(1);
+        self.persistence.auto_save_task = None;
+    }
+
     pub(super) fn load_note_async(
         note_id: u32,
         window: &mut Window,
@@ -370,7 +379,7 @@ impl DocumentEditorView {
 
             let save_request = this
                 .update(cx, |this, cx| {
-                    if this.persistence.auto_save_epoch != epoch {
+                    if !auto_save_request_is_current(epoch, this.persistence.auto_save_epoch) {
                         return None;
                     }
 
@@ -441,8 +450,11 @@ impl DocumentEditorView {
                         let message =
                             format!("Could not re-read the external file before saving: {error}");
                         this.update(cx, |this, cx| {
-                            this.persistence.save_state = SaveState::Error(message.into());
-                            cx.notify();
+                            if auto_save_request_is_current(epoch, this.persistence.auto_save_epoch)
+                            {
+                                this.persistence.save_state = SaveState::Error(message.into());
+                                cx.notify();
+                            }
                         })
                         .ok();
                         return;
@@ -451,6 +463,15 @@ impl DocumentEditorView {
             }
 
             if let Some(external) = external_conflict {
+                let is_current = this
+                    .read_with(cx, |this, _| {
+                        auto_save_request_is_current(epoch, this.persistence.auto_save_epoch)
+                    })
+                    .is_ok_and(|is_current| is_current);
+                if !is_current {
+                    return;
+                }
+
                 let draft = content.to_string();
                 let save_db = db.clone();
                 let cached = app_runtime
@@ -468,6 +489,12 @@ impl DocumentEditorView {
                     Ok(Ok(())) => {
                         let base = external_base.unwrap_or_default();
                         this.update(cx, |this, cx| {
+                            if !auto_save_request_is_current(
+                                epoch,
+                                this.persistence.auto_save_epoch,
+                            ) {
+                                return;
+                            }
                             this.set_external_file_conflict(
                                 base,
                                 content.to_string(),
@@ -480,16 +507,22 @@ impl DocumentEditorView {
                     Ok(Err(error)) => {
                         let message = error.to_string();
                         this.update(cx, |this, cx| {
-                            this.persistence.save_state = SaveState::Error(message.into());
-                            cx.notify();
+                            if auto_save_request_is_current(epoch, this.persistence.auto_save_epoch)
+                            {
+                                this.persistence.save_state = SaveState::Error(message.into());
+                                cx.notify();
+                            }
                         })
                         .ok();
                     }
                     Err(error) => {
                         let message = format!("Failed to join autosave task: {error}");
                         this.update(cx, |this, cx| {
-                            this.persistence.save_state = SaveState::Error(message.into());
-                            cx.notify();
+                            if auto_save_request_is_current(epoch, this.persistence.auto_save_epoch)
+                            {
+                                this.persistence.save_state = SaveState::Error(message.into());
+                                cx.notify();
+                            }
                         })
                         .ok();
                     }
@@ -562,7 +595,7 @@ impl DocumentEditorView {
             match result {
                 Ok(()) => {
                     this.update(cx, |this, cx| {
-                        if this.persistence.auto_save_epoch != epoch {
+                        if !auto_save_request_is_current(epoch, this.persistence.auto_save_epoch) {
                             return;
                         }
                         if can_write_file && !file_managed_by_app {
@@ -906,5 +939,16 @@ impl DocumentEditorView {
         } else {
             SaveState::Dirty
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::auto_save_request_is_current;
+
+    #[test]
+    fn resolving_a_conflict_invalidates_older_auto_save_requests() {
+        assert!(!auto_save_request_is_current(4, 5));
+        assert!(auto_save_request_is_current(5, 5));
     }
 }

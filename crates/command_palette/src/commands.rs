@@ -121,6 +121,12 @@ impl CommandPaletteView {
                 kind: PaletteCommandKind::OpenSettingsFile,
             },
             PaletteCommand {
+                label: "Setup Castle MCP".into(),
+                subtitle: "Connect installed Codex and OpenCode clients to Castle".into(),
+                icon: IconName::Settings2,
+                kind: PaletteCommandKind::SetupMcp,
+            },
+            PaletteCommand {
                 label: "Open cheatsheet".into(),
                 subtitle: "Browse keyboard shortcuts (F1)".into(),
                 icon: IconName::BookOpen,

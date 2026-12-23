@@ -11,6 +11,9 @@ serde = []
 schema = ["serde", "dep:schemars"]
 
 [dependencies]
+casefold = "0.1"
+unicode-normalization = "0.1"
+unicode-script = "0.5.8"
 calendar = { path = "../calendar" }
 entity = { path = "../entity" }
 workflow = { path = "../workflow" }

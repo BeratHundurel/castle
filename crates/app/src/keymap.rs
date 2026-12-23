@@ -946,7 +946,73 @@ mod tests {
         assert_eq!(board_action.predicate(), board_context.predicate());
     }
 
-    fn has_binding<T: 'static>(bindings: &[KeyBinding], key: &str, context: Option<&str>) -> bool {
+    #[test]
+    fn outline_navigation_and_editor_save_keep_their_registered_contexts() {
+        let bindings = default_bindings();
+        assert!(has_binding::<OutlinePrevious>(
+            &bindings,
+            "up",
+            Some("DocumentOutline")
+        ));
+        assert!(has_binding::<OutlineNext>(
+            &bindings,
+            "down",
+            Some("DocumentOutline")
+        ));
+        assert!(has_binding::<OutlineLeft>(
+            &bindings,
+            "left",
+            Some("DocumentOutline")
+        ));
+        assert!(has_binding::<OutlineRight>(
+            &bindings,
+            "right",
+            Some("DocumentOutline")
+        ));
+        assert!(has_binding::<OutlineOpen>(
+            &bindings,
+            "enter",
+            Some("DocumentOutline")
+        ));
+        assert!(has_binding::<OutlineClose>(
+            &bindings,
+            "escape",
+            Some("DocumentOutline")
+        ));
+        for key in ["up", "down", "left", "right", "enter", "escape"] {
+            let expected = KeyBinding::new(key, OutlineOpen, Some("DocumentOutline"));
+            assert_eq!(
+                bindings
+                    .iter()
+                    .filter(|binding| binding.predicate() == expected.predicate()
+                        && binding.keystrokes() == expected.keystrokes())
+                    .count(),
+                1,
+                "outline key {key} must have one unambiguous action"
+            );
+        }
+        let save_key = if cfg!(target_os = "macos") {
+            "cmd-s"
+        } else {
+            "ctrl-s"
+        };
+        assert!(has_binding::<SaveDocumentFile>(
+            &bindings,
+            save_key,
+            Some("DocumentEditor")
+        ));
+        assert!(!has_binding::<SaveDocumentFile>(
+            &bindings,
+            save_key,
+            Some("DocumentOutline")
+        ));
+    }
+
+    fn has_binding<T: 'static>(
+        bindings: &[KeyBinding],
+        key: &'static str,
+        context: Option<&str>,
+    ) -> bool {
         let expected = KeyBinding::new(key, CommandPaletteAction, context);
         bindings.iter().any(|binding| {
             binding.action().as_any().is::<T>()

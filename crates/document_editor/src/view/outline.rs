@@ -129,6 +129,9 @@ impl DocumentEditorView {
                                         Some(
                                             h_flex()
                                                 .id(("outline-item", index))
+                                                .debug_selector(move || {
+                                                    format!("document-outline-item-{index}")
+                                                })
                                                 .w_full()
                                                 .h_7()
                                                 .px_2()

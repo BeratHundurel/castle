@@ -1,5 +1,89 @@
 use super::*;
 
+struct SourceNavigationScrollGuard {
+    view: WeakEntity<DocumentEditorView>,
+}
+
+impl SourceNavigationScrollGuard {
+    fn new(view: WeakEntity<DocumentEditorView>) -> Self {
+        Self { view }
+    }
+}
+
+impl Element for SourceNavigationScrollGuard {
+    type RequestLayoutState = ();
+    type PrepaintState = Bounds<Pixels>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style {
+            position: Position::Absolute,
+            ..Default::default()
+        };
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _: &mut App,
+    ) -> Self::PrepaintState {
+        bounds
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let view = self.view.clone();
+        let pointer_view = view.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture && bounds.contains(&event.position) {
+                let _ = pointer_view.update(cx, |this, _| {
+                    this.invalidate_source_navigation_alignment();
+                });
+            }
+        });
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
+                return;
+            }
+            let delta = event.delta.pixel_delta(window.line_height());
+            if delta.y == px(0.) {
+                return;
+            }
+            let _ = view.update(cx, |this, _| {
+                this.invalidate_source_navigation_alignment();
+            });
+        });
+    }
+}
+
 impl DocumentEditorView {
     pub(crate) fn render_source(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (outline_in_layout, _) = editor_layout_signature(
@@ -84,6 +168,7 @@ impl DocumentEditorView {
                 .px(source_horizontal_padding(source_width))
                 .into_any_element()
         };
+        let navigation_view = view.downgrade();
 
         div()
             .id("document-source")
@@ -106,6 +191,7 @@ impl DocumentEditorView {
                     }
                 });
             })
+            .child(SourceNavigationScrollGuard::new(navigation_view))
             .child(div().size_full().min_w_0().py_4().child(input))
             .children(navigation_highlight)
             .children(vim_overlays)
@@ -186,6 +272,7 @@ impl DocumentEditorView {
                     "outline-source-navigation-highlight",
                     highlight.generation as usize,
                 ))
+                .debug_selector(|| "document-outline-navigation-highlight".into())
                 .absolute()
                 .top(top)
                 .left(horizontal_padding)

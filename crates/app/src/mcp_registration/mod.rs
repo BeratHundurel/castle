@@ -9,8 +9,15 @@ use anyhow::{Context, Result, bail};
 use settings::{AgentAccess, AgentAccessAvailability};
 use toml_edit::{DocumentMut, Item, Table, value};
 
-const MCP_SERVER_NAME: &str = "castle";
+const MCP_SERVER_NAME: &str = if cfg!(debug_assertions) {
+    "castle-development"
+} else {
+    "castle"
+};
 const CODEX_CONFIG_FILE_NAME: &str = "config.toml";
+
+mod launch;
+mod setup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegistrationStatus {
@@ -22,6 +29,10 @@ pub enum RegistrationStatus {
 pub struct McpAgentAccess;
 
 impl AgentAccess for McpAgentAccess {
+    fn setup_mcp(&self) -> std::result::Result<String, String> {
+        setup::register_detected_clients().map_err(|error| format!("{error:#}"))
+    }
+
     fn status(&self) -> std::result::Result<AgentAccessAvailability, String> {
         status()
             .map(agent_access_availability)
@@ -50,9 +61,9 @@ fn agent_access_availability(status: RegistrationStatus) -> AgentAccessAvailabil
 }
 
 pub fn register_installed() -> Result<()> {
-    let server_path = installed_server_path()?;
+    let server = launch::installed_launch()?;
     let codex_home = codex_home_from(|name| env::var_os(name))?;
-    register(&codex_home, &server_path)
+    register(&codex_home, &server.executable, &server.arguments)
 }
 
 pub fn unregister() -> Result<()> {
@@ -72,7 +83,7 @@ pub fn status() -> Result<RegistrationStatus> {
     }
 }
 
-fn register(codex_home: &Path, server_path: &Path) -> Result<()> {
+fn register(codex_home: &Path, server_path: &Path, arguments: &[String]) -> Result<()> {
     let config_path = codex_home.join(CODEX_CONFIG_FILE_NAME);
     let mut document = match fs::read_to_string(&config_path) {
         Ok(contents) => contents
@@ -91,13 +102,19 @@ fn register(codex_home: &Path, server_path: &Path) -> Result<()> {
 
     let mut castle = Table::new();
     castle.insert("command", value(server_path.to_string_lossy().into_owned()));
+    if !arguments.is_empty() {
+        let mut args = toml_edit::Array::new();
+        for argument in arguments {
+            args.push(argument.as_str());
+        }
+        castle.insert("args", value(args));
+    }
     mcp_servers.insert(MCP_SERVER_NAME, Item::Table(castle));
 
     fs::create_dir_all(codex_home)
         .with_context(|| format!("failed to create {}", codex_home.display()))?;
 
-    fs::write(&config_path, document.to_string())
-        .with_context(|| format!("failed to update {}", config_path.display()))?;
+    setup::write_config_atomically(&config_path, &document.to_string())?;
 
     Ok(())
 }
@@ -126,8 +143,7 @@ fn unregister_from(codex_home: &Path) -> Result<()> {
         return Ok(());
     }
 
-    fs::write(&config_path, document.to_string())
-        .with_context(|| format!("failed to update {}", config_path.display()))?;
+    setup::write_config_atomically(&config_path, &document.to_string())?;
     Ok(())
 }
 
@@ -159,6 +175,7 @@ fn server_path_beside(executable: &Path) -> Result<PathBuf> {
     let install_directory = executable
         .parent()
         .context("Castle's installation directory is unavailable")?;
+
     let expected = install_directory.join(server_executable_name());
     if expected.is_file() {
         return Ok(expected);
@@ -199,8 +216,13 @@ fn server_path_beside(executable: &Path) -> Result<PathBuf> {
     }
 
     bail!(
-        "Castle MCP server was not found beside Castle at {}",
-        expected.display()
+        "Castle MCP server was not found beside Castle at {}{}",
+        expected.display(),
+        if cfg!(debug_assertions) {
+            ". Run make mcp-development-build, then run MCP setup again."
+        } else {
+            ""
+        }
     )
 }
 
@@ -243,7 +265,7 @@ fn home_environment_variable() -> &'static str {
 
 #[cfg(target_os = "windows")]
 fn server_executable_name() -> &'static str {
-    "Castle-MCP.exe"
+    "castle-mcp.exe"
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -267,6 +289,7 @@ mod tests {
         register(
             directory.path(),
             Path::new(r"C:\Program Files\Castle\Castle-MCP.exe"),
+            &[],
         )?;
 
         let document = fs::read_to_string(config_path)?.parse::<DocumentMut>()?;
@@ -288,10 +311,10 @@ mod tests {
         let config_path = directory.path().join(CODEX_CONFIG_FILE_NAME);
         fs::write(
             &config_path,
-            "[mcp_servers.castle]\ncommand = \"custom-castle-mcp\"\n",
+            format!("[mcp_servers.{MCP_SERVER_NAME}]\ncommand = \"custom-castle-mcp\"\n"),
         )?;
 
-        register(directory.path(), Path::new("new-castle-mcp"))?;
+        register(directory.path(), Path::new("new-castle-mcp"), &[])?;
 
         let document = fs::read_to_string(config_path)?.parse::<DocumentMut>()?;
         assert_eq!(
@@ -307,14 +330,16 @@ mod tests {
         let config_path = directory.path().join(CODEX_CONFIG_FILE_NAME);
         fs::write(
             &config_path,
-            "model = \"gpt-test\"\n\n[mcp_servers.docs]\nurl = \"https://example.com/mcp\"\n\n[mcp_servers.castle]\ncommand = \"castle-mcp\"\n",
+            format!(
+                "model = \"gpt-test\"\n\n[mcp_servers.docs]\nurl = \"https://example.com/mcp\"\n\n[mcp_servers.{MCP_SERVER_NAME}]\ncommand = \"castle-mcp\"\n"
+            ),
         )?;
 
         unregister_from(directory.path())?;
 
         let document = fs::read_to_string(config_path)?.parse::<DocumentMut>()?;
         assert_eq!(document["model"].as_str(), Some("gpt-test"));
-        assert!(document["mcp_servers"].get("castle").is_none());
+        assert!(document["mcp_servers"].get(MCP_SERVER_NAME).is_none());
         assert_eq!(
             document["mcp_servers"]["docs"]["url"].as_str(),
             Some("https://example.com/mcp")
@@ -327,10 +352,26 @@ mod tests {
         let directory = tempfile::tempdir()?;
         fs::write(
             directory.path().join(CODEX_CONFIG_FILE_NAME),
-            "[mcp_servers.castle]\ncommand = \"castle-mcp\"\n",
+            format!("[mcp_servers.{MCP_SERVER_NAME}]\ncommand = \"castle-mcp\"\n"),
         )?;
 
         assert!(is_registered(directory.path())?);
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn prefers_stable_release_helper_over_legacy_downloads() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let app_path = directory.path().join("castle.exe");
+        let stable = directory.path().join("castle-mcp.exe");
+        fs::write(&stable, [])?;
+        fs::write(
+            directory.path().join("Castle-MCP-0.5.1-windows-x86_64.exe"),
+            [],
+        )?;
+
+        assert_eq!(server_path_beside(&app_path)?, stable);
         Ok(())
     }
 
@@ -353,6 +394,23 @@ mod tests {
         })?;
 
         assert_eq!(path, PathBuf::from(r"C:\CodexData"));
+        Ok(())
+    }
+
+    #[test]
+    fn finds_the_cargo_debug_server_beside_the_app() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let app_path = directory
+            .path()
+            .join(format!("castle{}", env::consts::EXE_SUFFIX));
+        let server_path = directory
+            .path()
+            .join(format!("castle-mcp{}", env::consts::EXE_SUFFIX));
+        fs::write(&server_path, [])?;
+        assert_eq!(
+            fs::canonicalize(server_path_beside(&app_path)?)?,
+            fs::canonicalize(server_path)?
+        );
         Ok(())
     }
 }

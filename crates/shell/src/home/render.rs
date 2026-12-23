@@ -34,7 +34,7 @@ impl AppShell {
                     .mx_auto()
                     .px_4()
                     .py_6()
-                    .gap_4()
+                    .gap_6()
                     .child(
                         h_flex()
                             .w_full()
