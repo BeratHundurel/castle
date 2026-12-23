@@ -142,7 +142,7 @@ impl BoardTemplatePicker {
                 .content({
                     let picker_view = picker_view.clone();
                     move |content, _, cx| {
-                        content.p_0().child(
+                        content.min_h_0().p_0().child(
                             picker_view
                                 .read(cx)
                                 .render_board_template_picker(picker_view.clone(), cx),
@@ -297,6 +297,7 @@ impl BoardTemplatePicker {
 
                                 h_flex()
                                     .id(SharedString::from(format!("board-template-row-{key}")))
+                                    .debug_selector(|| format!("board-template-row-{key}"))
                                     .w_full()
                                     .min_w_0()
                                     .items_center()
@@ -673,7 +674,9 @@ mod tests {
     use super::*;
 
     use gpui_kit::component::Root;
-    use gpui_kit::{Render, TestAppContext, VisualTestContext, size};
+    use gpui_kit::{
+        Render, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, size,
+    };
 
     struct EmptyView;
 
@@ -683,8 +686,9 @@ mod tests {
         }
     }
 
-    #[gpui_kit::test]
-    fn template_picker_footer_reaches_the_dialog_bottom(cx: &mut TestAppContext) {
+    fn open_test_picker(
+        cx: &mut TestAppContext,
+    ) -> (Entity<BoardTemplatePicker>, VisualTestContext) {
         let mut picker = None;
         cx.update(|cx| {
             cx.set_global(gpui_kit::component::Theme::default());
@@ -723,6 +727,71 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
+        (picker, cx)
+    }
+
+    fn scroll_template_list(cx: &mut VisualTestContext, delta_y: f32) {
+        let position = cx
+            .debug_bounds("board-template-picker")
+            .expect("template picker should render")
+            .center();
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta_y))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn template_list_scrolls_between_its_first_and_last_rows(cx: &mut TestAppContext) {
+        let (picker, mut cx) = open_test_picker(cx);
+        let (first, last) = picker.read_with(&cx, |picker, _| {
+            let templates = &picker.state.as_ref().expect("picker state").templates;
+            let selector = |template: &BoardTemplate| -> &'static str {
+                format!("board-template-row-{}", template.id.key()).leak()
+            };
+            (
+                selector(templates.first().expect("first template")),
+                selector(templates.last().expect("last template")),
+            )
+        });
+        let initial_first = cx.debug_bounds(first).expect("first row");
+        let footer = cx
+            .debug_bounds("board-template-picker-footer")
+            .expect("footer");
+        let picker_bounds = cx
+            .debug_bounds("board-template-picker")
+            .expect("template picker");
+        let dialog = cx.debug_bounds("dialog-0").expect("dialog");
+        assert!(
+            picker_bounds.bottom() <= dialog.bottom(),
+            "picker must stay inside the dialog: {picker_bounds:?}"
+        );
+        assert!(footer.bottom() <= picker_bounds.bottom());
+        assert!(cx.debug_bounds(last).expect("last row").bottom() > footer.top());
+
+        scroll_template_list(&mut cx, -10_000.);
+        let last_row = cx.debug_bounds(last).expect("last row");
+        assert!(
+            last_row.bottom() <= footer.top(),
+            "last row must be fully visible above the footer: {last_row:?}, {footer:?}"
+        );
+        assert_eq!(
+            cx.debug_bounds("board-template-picker-footer"),
+            Some(footer),
+            "footer must stay fixed while the list scrolls"
+        );
+
+        scroll_template_list(&mut cx, 10_000.);
+        assert_eq!(cx.debug_bounds(first), Some(initial_first));
+    }
+
+    #[gpui_kit::test]
+    fn template_picker_footer_reaches_the_dialog_bottom(cx: &mut TestAppContext) {
+        let (picker, mut cx) = open_test_picker(cx);
         assert!(picker.read_with(&cx, |picker, _| picker.dialog_open));
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
         assert!(cx.debug_bounds("board-template-picker").is_some());
