@@ -6,7 +6,7 @@ Write a brief, turn a sentence into a task, organize it on a board, and bring th
 board back into your notes. Castle keeps your writing and planning connected in
 one desktop app, with your workspace stored on your computer.
 
-![A project board in Castle, with lists, cards, and saved views](images/board.jpg)
+![A project board in Castle, with lists, cards, and saved views](images/board.png)
 
 ## Write and connect ideas
 
@@ -20,7 +20,7 @@ one desktop app, with your workspace stored on your computer.
 - **Files in their own format:** open Markdown, JSON, and plain text files, or
   import a folder into your workspace.
 
-![A Markdown note in Castle with tables, links, and a navigable outline](images/note.jpg)
+![A Markdown note in Castle with tables, links, and a navigable outline](images/note.png)
 
 ## Plan work your way
 
@@ -41,7 +41,7 @@ Use **Quick Capture** to save a note or task without interrupting what you are
 doing. Search across notes and board content, including card descriptions, with
 a preview before opening the matching item.
 
-![Workspace search in Castle, with results and a highlighted note preview](images/search.jpg)
+![Workspace search in Castle, with results and a highlighted note preview](images/search.png)
 
 The command palette puts creation, navigation, themes, and settings within reach
 of the keyboard. Pin important items, keep several tabs open, and choose the
