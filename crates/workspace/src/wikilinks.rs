@@ -612,26 +612,6 @@ pub fn workspace_navigation_target(
     }
 }
 
-#[allow(dead_code)]
-fn wikilink_query_at_cursor(text: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
-    if cursor > text.len() || !text.is_char_boundary(cursor) {
-        return None;
-    }
-    let line_start = text[..cursor].rfind('\n').map_or(0, |index| index + 1);
-    let opening = text[line_start..cursor].rfind("[[")? + line_start;
-    if opening > 0 && text.as_bytes().get(opening - 1) == Some(&b'\\') {
-        return None;
-    }
-    let query = &text[opening + 2..cursor];
-    let replace_end = if text[cursor..].starts_with("]]") {
-        cursor + 2
-    } else {
-        cursor
-    };
-    (!query.contains([']', '|', '`']) && query.len() <= 128)
-        .then_some((opening..replace_end, query))
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReferenceCompletionMode {
     Link(Option<storage::workspace::links::WorkspaceItemKind>),
@@ -1290,89 +1270,6 @@ struct WikiLinkCompletionCandidate {
     new_text: String,
 }
 
-#[allow(dead_code)]
-fn wikilink_completion_candidates(
-    query: &str,
-    note_id: i64,
-    project_id: Option<i64>,
-    note_catalog: &[storage::note::links::NoteLinkCatalogEntry],
-    workspace_catalog: &[storage::workspace::links::WorkspaceCatalogEntry],
-) -> Vec<WikiLinkCompletionCandidate> {
-    let (selected_kind, query) = query
-        .split_once(':')
-        .and_then(|(prefix, query)| {
-            let kind = match prefix.trim().to_ascii_lowercase().as_str() {
-                "note" => storage::workspace::links::WorkspaceItemKind::Note,
-                "board" => storage::workspace::links::WorkspaceItemKind::Board,
-                "list" => storage::workspace::links::WorkspaceItemKind::List,
-                "card" => storage::workspace::links::WorkspaceItemKind::Card,
-                _ => return None,
-            };
-            Some((Some(kind), query.trim()))
-        })
-        .unwrap_or((None, query));
-
-    let mut candidates = Vec::new();
-    if selected_kind.is_none()
-        || selected_kind == Some(storage::workspace::links::WorkspaceItemKind::Note)
-    {
-        candidates.extend(
-            wikilink_matches(query, note_id, project_id, note_catalog)
-                .into_iter()
-                .map(|note| WikiLinkCompletionCandidate {
-                    label: note.title.clone(),
-                    detail: note.project_name.clone(),
-                    kind: CompletionItemKind::FILE,
-                    new_text: wikilink_for_candidate(&note, note_catalog),
-                }),
-        );
-    }
-
-    if selected_kind != Some(storage::workspace::links::WorkspaceItemKind::Note) {
-        let normalized_query = query.to_lowercase();
-        let mut workspace_matches = workspace_catalog
-            .iter()
-            .filter(|entry| entry.item.kind != storage::workspace::links::WorkspaceItemKind::Note)
-            .filter(|entry| selected_kind.is_none_or(|kind| entry.item.kind == kind))
-            .filter(|entry| {
-                normalized_query.is_empty()
-                    || entry.title.to_lowercase().contains(&normalized_query)
-                    || entry
-                        .breadcrumb()
-                        .to_lowercase()
-                        .contains(&normalized_query)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        workspace_matches.sort_by_key(|entry| {
-            (
-                entry.project_id != project_id,
-                entry.item.kind.as_str(),
-                !entry.title.to_lowercase().starts_with(&normalized_query),
-                entry.breadcrumb().to_lowercase(),
-                entry.item.id,
-            )
-        });
-        candidates.extend(workspace_matches.into_iter().map(|entry| {
-            let kind = match entry.item.kind {
-                storage::workspace::links::WorkspaceItemKind::Board => CompletionItemKind::MODULE,
-                storage::workspace::links::WorkspaceItemKind::List => CompletionItemKind::FOLDER,
-                storage::workspace::links::WorkspaceItemKind::Card => CompletionItemKind::VALUE,
-                storage::workspace::links::WorkspaceItemKind::Note => CompletionItemKind::FILE,
-            };
-            WikiLinkCompletionCandidate {
-                label: entry.title.clone(),
-                detail: Some(entry.breadcrumb()),
-                kind,
-                new_text: entry.stable_link(),
-            }
-        }));
-    }
-
-    candidates.truncate(12);
-    candidates
-}
-
 fn wikilink_matches(
     query: &str,
     note_id: i64,
@@ -1477,10 +1374,14 @@ mod tests {
 
     #[test]
     fn detects_only_an_open_wikilink_at_the_cursor() {
-        assert_eq!(wikilink_query_at_cursor("a [[Al", 6), Some((2..6, "Al")));
-        assert_eq!(wikilink_query_at_cursor("[[The]]", 5), Some((0..7, "The")));
-        assert_eq!(wikilink_query_at_cursor("[[done]]", 8), None);
-        assert_eq!(wikilink_query_at_cursor(r"\[[no", 5), None);
+        let query_at = |text, cursor| {
+            reference_query_at_cursor(text, cursor)
+                .map(|reference| (reference.replace_range, reference.query))
+        };
+        assert_eq!(query_at("a [[Al", 6), Some((2..6, "Al".to_string())));
+        assert_eq!(query_at("[[The]]", 5), Some((0..7, "The".to_string())));
+        assert_eq!(query_at("[[done]]", 8), None);
+        assert_eq!(query_at(r"\[[no", 5), None);
     }
 
     #[test]

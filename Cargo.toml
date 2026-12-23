@@ -26,7 +26,6 @@ resolver = "2"
 [workspace.package]
 version = "0.5.1"
 edition = "2024"
-publish = false
 
 [workspace.dependencies]
 gpui-kit = "1.1.0"
