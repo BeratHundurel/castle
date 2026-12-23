@@ -1,7 +1,13 @@
+mod action;
 mod date;
 mod event;
 mod recurrence;
 
+pub use action::{
+    CloseCalendarDetailsAction, OpenCalendarDayAction, SaveCalendarDetailsAction,
+    SelectNextCalendarDayAction, SelectNextCalendarWeekAction, SelectPreviousCalendarDayAction,
+    SelectPreviousCalendarWeekAction,
+};
 use chrono::{Datelike, Duration, Local, NaiveDate};
 pub use date::{CalendarDate, CalendarDateError};
 pub use event::{CalendarEvent, CalendarEventError};
@@ -13,18 +19,18 @@ use gpui_kit::component::{
     calendar::Date,
     date_picker::{DatePickerEvent, DatePickerState},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
     searchable_list::{SearchableListItem, SearchableVec},
     select::{Select, SelectEvent, SelectState},
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, FontWeight, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_kit::{EventEmitter, FocusHandle, Focusable};
+use gpui_kit::{EventEmitter, FocusHandle, Focusable, ScrollHandle};
 pub use recurrence::{
     GenerationMode, RecurrenceError, RecurrenceFrequency, RecurrenceOccurrence, RecurrenceRule,
     RecurrenceRuleError, RecurrenceSeries, Weekday, expand_series, project_occurrences,
@@ -237,6 +243,9 @@ pub(crate) struct CalendarPanelState {
     pub(crate) recurrence_on_schedule: bool,
     pub(crate) recurrence_form_open: bool,
     pub(crate) selected_date: Option<NaiveDate>,
+    /// Day to scroll into view once its cell has been laid out.
+    reveal_day: Option<NaiveDate>,
+    month_scroll: ScrollHandle,
     pub(crate) schedule_item_form_open: bool,
     pub(crate) scheduling_item: bool,
     pub(crate) schedule_item_error: Option<SharedString>,
@@ -244,6 +253,8 @@ pub(crate) struct CalendarPanelState {
     pub(crate) selected_entry_id: Option<i64>,
     pub(crate) selected_reminder_id: Option<i64>,
     pub(crate) new_reminder_date: Option<String>,
+    /// Saved title and date the open reminder is compared against.
+    reminder_baseline: (String, String),
     pub(crate) saving_reminder: bool,
     pub(crate) reminder_error: Option<SharedString>,
     pub(crate) detail_title_input: Entity<InputState>,
@@ -299,6 +310,8 @@ impl CalendarPanelState {
             recurrence_on_schedule: false,
             recurrence_form_open: false,
             selected_date: None,
+            reveal_day: None,
+            month_scroll: ScrollHandle::new(),
             schedule_item_form_open: false,
             scheduling_item: false,
             schedule_item_error: None,
@@ -308,6 +321,7 @@ impl CalendarPanelState {
             selected_entry_id: None,
             selected_reminder_id: None,
             new_reminder_date: None,
+            reminder_baseline: Default::default(),
             saving_reminder: false,
             reminder_error: None,
             detail_title_input: cx.new(|cx| InputState::new(window, cx).placeholder("Title")),
@@ -459,16 +473,37 @@ impl CalendarWorkspace {
                     cx,
                 );
             });
-            cx.observe(&title, |_, _, cx| cx.notify()).detach();
+            let mut last_title = title.read(cx).value();
+            cx.subscribe_in(
+                &title,
+                window,
+                move |this, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let title = input.read(cx).value();
+                        if title != last_title
+                            && let Some(draft) = this.drafts.get_mut(&entry_id)
+                        {
+                            draft.error = None;
+                        }
+                        last_title = title;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.save_open_details(window, cx),
+                    _ => {}
+                },
+            )
+            .detach();
             cx.subscribe_in(
                 &due_picker,
                 window,
-                move |this, _, event: &DatePickerEvent, _, cx| {
-                    if let DatePickerEvent::Change(value) = event
-                        && matches!(value.date(), Date::Single(_))
-                    {
+                move |this, _, event: &DatePickerEvent, window, cx| {
+                    let DatePickerEvent::Change(value) = event;
+                    if matches!(value.date(), Date::Single(_)) {
                         if let Some(draft) = this.drafts.get_mut(&entry_id) {
                             draft.error = None;
+                            if value.is_some() {
+                                draft.title.update(cx, |input, cx| input.focus(window, cx));
+                            }
                         }
                         cx.notify();
                     }
@@ -496,20 +531,97 @@ impl CalendarWorkspace {
         self.state.selected_entry_id = Some(entry_id);
         self.state.detail_title_input = draft.title.clone();
         self.state.detail_due_picker = draft.due_picker.clone();
+        self.show_details(window, cx);
+    }
+
+    /// Brings the details on screen with the title ready for typing.
+    fn show_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.route_narrow(CalendarRoute::Month) {
             cx.emit(CalendarWorkspaceEvent::Navigate(CalendarRoute::Item));
         }
+        // Navigation focuses the page it opens, so claim focus after it runs.
+        cx.defer_in(window, |this, window, cx| {
+            if this.details_open() {
+                this.state
+                    .detail_title_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+        });
         cx.notify();
     }
 
-    pub(crate) fn close_calendar_entry(&mut self, cx: &mut Context<Self>) {
+    fn details_open(&self) -> bool {
+        self.state.selected_entry_id.is_some() || self.reminder_open()
+    }
+
+    fn reminder_open(&self) -> bool {
+        self.state.selected_reminder_id.is_some() || self.state.new_reminder_date.is_some()
+    }
+
+    pub(crate) fn close_calendar_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.selected_entry_id = None;
         self.state.selected_reminder_id = None;
         self.state.new_reminder_date = None;
+        self.focus_page(window, cx);
         cx.notify();
     }
 
+    /// Keeps keyboard input on the calendar after a focused control disappears.
+    fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = &self.page_focus {
+            focus.focus(window, cx);
+        }
+    }
+
+    /// Steps back one level and reports whether there was anything to close.
+    fn step_back(
+        &mut self,
+        route: CalendarRoute,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match route {
+            CalendarRoute::Month if self.details_open() => self.close_calendar_entry(window, cx),
+            CalendarRoute::Month if self.state.selected_date.is_some() => {
+                self.close_schedule_item_form(window, cx);
+                self.state.selected_date = None;
+                self.focus_page(window, cx);
+                cx.notify();
+            }
+            CalendarRoute::Item => {
+                self.close_calendar_entry(window, cx);
+                cx.emit(CalendarWorkspaceEvent::Navigate(CalendarRoute::Month));
+            }
+            CalendarRoute::Month | CalendarRoute::Recurring => return false,
+        }
+        true
+    }
+
+    /// Saves whichever details are open; unchanged details are left alone.
+    pub(crate) fn save_open_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.selected_entry_id.is_some() {
+            if self.selected_dirty(cx) {
+                self.save_calendar_entry(window, cx);
+            }
+        } else if self.state.new_reminder_date.is_some() || self.reminder_dirty(cx) {
+            self.save_calendar_reminder(window, cx);
+        }
+    }
+
     pub(crate) fn select_calendar_day(
+        &mut self,
+        date: NaiveDate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.highlight_calendar_day(date, window, cx);
+        self.focus_page(window, cx);
+        if self.route_narrow(CalendarRoute::Month) {
+            cx.emit(CalendarWorkspaceEvent::Navigate(CalendarRoute::Item));
+        }
+    }
+
+    fn highlight_calendar_day(
         &mut self,
         date: NaiveDate,
         window: &mut Window,
@@ -527,9 +639,86 @@ impl CalendarWorkspace {
             self.state.month = month;
             self.load_calendar(self.board_id, window, cx);
         }
+        cx.notify();
+    }
+
+    /// Moves the selected day without leaving the month. With nothing selected,
+    /// the first press picks today or the start of the visible month.
+    fn move_calendar_day(&mut self, days: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reminder_dirty(cx) {
+            return;
+        }
+        let day = match self.state.selected_date {
+            Some(date) => date.checked_add_signed(Duration::days(days)),
+            None => {
+                let today = Local::now().date_naive();
+                Some(if today.with_day(1) == Some(self.state.month) {
+                    today
+                } else {
+                    self.state.month
+                })
+            }
+        };
+        if let Some(day) = day {
+            self.state.reveal_day = Some(day);
+            self.highlight_calendar_day(day, window, cx);
+        }
+    }
+
+    /// Opens the selected day and reports whether there was one to open.
+    fn open_selected_day(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(date) = self.state.selected_date.filter(|_| !self.details_open()) else {
+            return false;
+        };
+        // Narrow windows have no agenda beside the month, so show that first.
         if self.route_narrow(CalendarRoute::Month) {
             cx.emit(CalendarWorkspaceEvent::Navigate(CalendarRoute::Item));
+            return true;
         }
+        let date = date.to_string();
+        let first_entry = self
+            .state
+            .entries
+            .iter()
+            .filter(|entry| entry.due_on == date)
+            .min_by_key(|entry| {
+                let rank = match calendar_entry_lifecycle(entry) {
+                    EntryLifecycleState::Open => 0,
+                    EntryLifecycleState::Completed => 1,
+                    EntryLifecycleState::Cancelled => 2,
+                };
+                (rank, &entry.title)
+            })
+            .map(|entry| entry.entry_id);
+        let first_reminder = self
+            .state
+            .reminders
+            .iter()
+            .find(|reminder| reminder.date == date)
+            .map(|reminder| reminder.id);
+        if let Some(entry_id) = first_entry {
+            self.open_calendar_entry(entry_id, window, cx);
+        } else if let Some(reminder_id) = first_reminder {
+            self.open_calendar_reminder(reminder_id, window, cx);
+        } else {
+            self.create_calendar_reminder(date, window, cx);
+        }
+        true
+    }
+
+    fn reveal_day_cell(&mut self, cell: Bounds<Pixels>, cx: &mut Context<Self>) {
+        self.state.reveal_day = None;
+        let viewport = self.state.month_scroll.bounds();
+        let shift = if cell.top() < viewport.top() {
+            viewport.top() - cell.top()
+        } else if cell.bottom() > viewport.bottom() {
+            viewport.bottom() - cell.bottom()
+        } else {
+            return;
+        };
+        let mut offset = self.state.month_scroll.offset();
+        offset.y += shift;
+        self.state.month_scroll.set_offset(offset);
         cx.notify();
     }
 
@@ -719,6 +908,7 @@ impl CalendarWorkspace {
                         }
                         this.state.entries = entries;
                         this.state.reminders = reminders;
+                        this.sync_open_reminder(window, cx);
                         this.state.recurring = recurring;
                         this.state.error = None;
                         if lists_changed {
@@ -1001,6 +1191,7 @@ pub struct CalendarWorkspace {
     drafts: HashMap<i64, EntryDraft>,
     load_revision: u64,
     route_narrow: [bool; 3],
+    page_focus: Option<FocusHandle>,
 }
 
 impl EventEmitter<CalendarWorkspaceEvent> for CalendarWorkspace {}
@@ -1031,6 +1222,7 @@ impl CalendarWorkspace {
             drafts: HashMap::new(),
             load_revision: 0,
             route_narrow: [false; 3],
+            page_focus: None,
         }
     }
     fn route_narrow(&self, route: CalendarRoute) -> bool {
@@ -1181,29 +1373,66 @@ impl CalendarWorkspace {
         self.state.selected_entry_id = None;
         self.state.selected_reminder_id = None;
         self.state.new_reminder_date = Some(date.clone());
+        self.start_reminder_draft(String::new(), date, window, cx);
+    }
+
+    fn start_reminder_draft(
+        &mut self,
+        title: String,
+        date: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.state.reminder_error = None;
-
-        self.state.detail_title_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Reminder title"));
-
-        cx.observe(&self.state.detail_title_input, |_, _, cx| cx.notify())
-            .detach();
+        self.state.detail_title_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Reminder title")
+                .default_value(title.clone())
+        });
+        // Enter also emits Change without altering the text, which must not hide
+        // the error that same Enter produced.
+        let mut last_title = self.state.detail_title_input.read(cx).value();
+        cx.subscribe_in(
+            &self.state.detail_title_input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let title = input.read(cx).value();
+                    if title != last_title {
+                        this.state.reminder_error = None;
+                    }
+                    last_title = title;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.save_open_details(window, cx),
+                _ => {}
+            },
+        )
+        .detach();
 
         self.state.detail_due_picker =
             cx.new(|cx| DatePickerState::new(window, cx).date_format("%Y-%m-%d"));
-
-        cx.observe(&self.state.detail_due_picker, |_, _, cx| cx.notify())
-            .detach();
-
         self.state.detail_due_picker.update(cx, |picker, cx| {
             picker.set_date(Date::Single(parse_calendar_date(Some(&date))), window, cx)
         });
+        let title_input = self.state.detail_title_input.clone();
+        cx.subscribe_in(
+            &self.state.detail_due_picker,
+            window,
+            move |this, _, event: &DatePickerEvent, window, cx| {
+                let DatePickerEvent::Change(value) = event;
+                this.state.reminder_error = None;
+                // Enter on the picker reopens it; return to the title so Enter saves.
+                if value.is_some() {
+                    title_input.update(cx, |input, cx| input.focus(window, cx));
+                }
+                cx.notify();
+            },
+        )
+        .detach();
 
-        if self.route_narrow(CalendarRoute::Month) {
-            cx.emit(CalendarWorkspaceEvent::Navigate(CalendarRoute::Item));
-        }
-
-        cx.notify();
+        self.state.reminder_baseline = (title, date);
+        self.show_details(window, cx);
     }
 
     pub fn open_calendar_reminder(
@@ -1226,55 +1455,93 @@ impl CalendarWorkspace {
         self.state.selected_entry_id = None;
         self.state.selected_reminder_id = Some(reminder_id);
         self.state.new_reminder_date = None;
-        self.state.reminder_error = None;
-        self.state.detail_title_input =
-            cx.new(|cx| InputState::new(window, cx).default_value(reminder.title));
-        cx.observe(&self.state.detail_title_input, |_, _, cx| cx.notify())
-            .detach();
-        self.state.detail_due_picker =
-            cx.new(|cx| DatePickerState::new(window, cx).date_format("%Y-%m-%d"));
-        cx.observe(&self.state.detail_due_picker, |_, _, cx| cx.notify())
-            .detach();
+        self.start_reminder_draft(reminder.title, reminder.date, window, cx);
+    }
+
+    fn reminder_draft(&self, cx: &App) -> (String, String) {
+        (
+            self.state
+                .detail_title_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            date_picker_value(self.state.detail_due_picker.read(cx)),
+        )
+    }
+
+    fn reminder_dirty(&self, cx: &App) -> bool {
+        self.reminder_open() && self.reminder_draft(cx) != self.state.reminder_baseline
+    }
+
+    fn reset_reminder_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (title, date) = self.state.reminder_baseline.clone();
+        self.state
+            .detail_title_input
+            .update(cx, |input, cx| input.set_value(title, window, cx));
         self.state.detail_due_picker.update(cx, |picker, cx| {
-            picker.set_date(
-                Date::Single(parse_calendar_date(Some(&reminder.date))),
-                window,
-                cx,
-            )
+            picker.set_date(Date::Single(parse_calendar_date(Some(&date))), window, cx)
         });
-        if self.route_narrow(CalendarRoute::Month) {
-            cx.emit(CalendarWorkspaceEvent::Navigate(CalendarRoute::Item));
-        }
+        self.state.reminder_error = None;
         cx.notify();
+    }
+
+    fn discard_reminder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.saving_reminder {
+            return;
+        }
+        self.reset_reminder_draft(window, cx);
+        self.state
+            .detail_title_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Follows changes made elsewhere unless the user has edits in progress.
+    fn sync_open_reminder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(saved) = self
+            .state
+            .reminders
+            .iter()
+            .find(|reminder| Some(reminder.id) == self.state.selected_reminder_id)
+            .map(|reminder| (reminder.title.clone(), reminder.date.clone()))
+        else {
+            return;
+        };
+        if self.state.saving_reminder || saved == self.state.reminder_baseline {
+            return;
+        }
+        let dirty = self.reminder_dirty(cx);
+        self.state.reminder_baseline = saved;
+        if !dirty {
+            self.reset_reminder_draft(window, cx);
+        }
     }
 
     pub(crate) fn save_calendar_reminder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.saving_reminder {
             return;
         }
-        let title = self
-            .state
-            .detail_title_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let Some(date) = date_picker_option(self.state.detail_due_picker.read(cx)) else {
-            self.state.reminder_error = Some("Choose a date for this reminder".into());
-            cx.notify();
-            return;
+        let (title, date) = self.reminder_draft(cx);
+        let error = if title.is_empty() {
+            Some("Title cannot be empty")
+        } else if date.is_empty() {
+            Some("Choose a date for this reminder")
+        } else {
+            None
         };
-        if title.is_empty() {
-            self.state.reminder_error = Some("Title cannot be empty".into());
+        if let Some(error) = error {
+            self.state.reminder_error = Some(error.into());
             cx.notify();
             return;
         }
+        let reminder_id = self.state.selected_reminder_id;
+        let draft_id = self.state.detail_title_input.entity_id();
         self.state.saving_reminder = true;
         self.state.reminder_error = None;
         let task = self.service.save_reminder(
             cx.background_executor().clone(),
             SaveCalendarReminder {
-                id: self.state.selected_reminder_id,
+                id: reminder_id,
                 title,
                 date,
             },
@@ -1283,20 +1550,46 @@ impl CalendarWorkspace {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.state.saving_reminder = false;
-                match result {
+                // The user may have opened something else while this was saving.
+                let still_open =
+                    this.reminder_open() && this.state.detail_title_input.entity_id() == draft_id;
+                let error = match result {
                     Ok(Ok(reminder)) => {
-                        this.state.selected_reminder_id = Some(reminder.id);
-                        this.state.new_reminder_date = None;
-                        this.state.reminder_error = None;
-                        if let Ok(date) = NaiveDate::parse_from_str(&reminder.date, "%Y-%m-%d") {
-                            this.state.month = date.with_day(1).unwrap_or(date);
-                            this.state.selected_date = Some(date);
+                        if still_open {
+                            this.state.selected_reminder_id = Some(reminder.id);
+                            this.state.new_reminder_date = None;
+                            this.state.reminder_error = None;
+                            this.state.reminder_baseline =
+                                (reminder.title.clone(), reminder.date.clone());
+                            if let Ok(date) = NaiveDate::parse_from_str(&reminder.date, "%Y-%m-%d")
+                            {
+                                this.state.month = date.with_day(1).unwrap_or(date);
+                                this.state.selected_date = Some(date);
+                            }
+                        }
+                        // Show the saved values without waiting for the reload.
+                        match this
+                            .state
+                            .reminders
+                            .iter_mut()
+                            .find(|existing| existing.id == reminder.id)
+                        {
+                            Some(existing) => *existing = reminder,
+                            None => this.state.reminders.push(reminder),
                         }
                         cx.emit(CalendarWorkspaceEvent::ReminderCommitted);
                         this.load_calendar(this.board_id, window, cx);
+                        None
                     }
-                    Ok(Err(error)) => this.state.reminder_error = Some(error.to_string().into()),
-                    Err(error) => this.state.reminder_error = Some(error.to_string().into()),
+                    Ok(Err(error)) => Some(error.to_string()),
+                    Err(error) => Some(error.to_string()),
+                };
+                if let Some(error) = error {
+                    if still_open {
+                        this.state.reminder_error = Some(error.into());
+                    } else {
+                        this.state.error = Some(format!("Could not save reminder: {error}").into());
+                    }
                 }
                 cx.notify();
             })
@@ -1329,8 +1622,9 @@ impl CalendarWorkspace {
                         this.state
                             .reminders
                             .retain(|reminder| reminder.id != reminder_id);
-                        this.state.selected_reminder_id = None;
-                        this.state.new_reminder_date = None;
+                        if this.state.selected_reminder_id == Some(reminder_id) {
+                            this.close_calendar_entry(window, cx);
+                        }
                         cx.emit(CalendarWorkspaceEvent::ReminderCommitted);
                         this.load_calendar(this.board_id, window, cx);
                     }
@@ -1389,6 +1683,7 @@ impl CalendarWorkspace {
             });
             draft.status = draft.baseline_status;
             draft.error = None;
+            draft.title.update(cx, |input, cx| input.focus(window, cx));
         }
         cx.notify();
     }

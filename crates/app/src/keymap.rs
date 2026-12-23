@@ -18,10 +18,12 @@ use document_editor::action::{
     ToggleFocusMode, ToggleTask, ToggleTypewriterScrolling, ToggleZenMode, VimKey, VimKeyAction,
 };
 use shell::{
-    CloseActiveTabAction, CycleNextTab, CyclePrevTab, ExportWorkspaceAction,
-    FocusSidebarSearchAction, ImportFileAction, ImportFolderProjectAction, ImportWorkspaceAction,
-    NewBoardAction, NewNoteAction, NewProjectAction, NewTabAction, OpenCheatsheetAction,
-    OpenSettingsAction, ToggleSidebarAction,
+    CloseActiveTabAction, CloseCalendarDetailsAction, CycleNextTab, CyclePrevTab,
+    ExportWorkspaceAction, FocusSidebarSearchAction, ImportFileAction, ImportFolderProjectAction,
+    ImportWorkspaceAction, NewBoardAction, NewNoteAction, NewProjectAction, NewTabAction,
+    OpenCalendarDayAction, OpenCheatsheetAction, OpenSettingsAction, SaveCalendarDetailsAction,
+    SelectNextCalendarDayAction, SelectNextCalendarWeekAction, SelectPreviousCalendarDayAction,
+    SelectPreviousCalendarWeekAction, ToggleSidebarAction,
 };
 
 struct ShortcutRegistry(Vec<ShortcutReference>);
@@ -137,6 +139,24 @@ fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("enter", OpenSelectedBoardItemAction, Some("BoardView")),
         KeyBinding::new("escape", ClearBoardSelectionAction, Some("BoardView")),
         KeyBinding::new("delete", DeleteSelectedBoardItemAction, Some("BoardView")),
+        KeyBinding::new(
+            "left",
+            SelectPreviousCalendarDayAction,
+            Some("CalendarPage"),
+        ),
+        KeyBinding::new("right", SelectNextCalendarDayAction, Some("CalendarPage")),
+        KeyBinding::new("up", SelectPreviousCalendarWeekAction, Some("CalendarPage")),
+        KeyBinding::new("down", SelectNextCalendarWeekAction, Some("CalendarPage")),
+        KeyBinding::new("enter", OpenCalendarDayAction, Some("CalendarPage")),
+        KeyBinding::new("escape", CloseCalendarDetailsAction, Some("CalendarPage")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-enter", SaveCalendarDetailsAction, Some("CalendarPage")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new(
+            "ctrl-enter",
+            SaveCalendarDetailsAction,
+            Some("CalendarPage"),
+        ),
         KeyBinding::new(
             "backspace",
             DeleteSelectedBoardItemAction,

@@ -1,4 +1,6 @@
 use super::*;
+use gpui_kit::base::InteractiveElementExt as _;
+use gpui_kit::component::input::Escape as InputEscape;
 use gpui_kit::{IntoElement, Render, canvas};
 
 const CALENDAR_RAIL_WIDTH: f32 = 336.;
@@ -16,10 +18,45 @@ impl CalendarPage {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        let focus = cx.focus_handle();
+        if route == CalendarRoute::Month {
+            workspace.update(cx, |model, _| model.page_focus = Some(focus.clone()));
+        }
         Self {
             workspace,
             route,
-            focus: cx.focus_handle(),
+            focus,
+        }
+    }
+
+    fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let route = self.route;
+        let handled = self
+            .workspace
+            .update(cx, |model, cx| model.step_back(route, window, cx));
+        if !handled {
+            cx.propagate();
+        }
+    }
+
+    /// Day keys apply to the month itself; focused controls keep their own.
+    fn move_day(&mut self, days: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.route == CalendarRoute::Month && self.focus.is_focused(window) {
+            self.workspace
+                .update(cx, |model, cx| model.move_calendar_day(days, window, cx));
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn open_day(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handled = self.route == CalendarRoute::Month
+            && self.focus.is_focused(window)
+            && self
+                .workspace
+                .update(cx, |model, cx| model.open_selected_day(window, cx));
+        if !handled {
+            cx.propagate();
         }
     }
 
@@ -46,22 +83,45 @@ impl Render for CalendarPage {
             .id("calendar-page")
             .debug_selector(move || format!("calendar-page-{route:?}"))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    let route = this.route;
-                    this.workspace.update(cx, |model, cx| {
-                        if route == CalendarRoute::Month {
-                            model.state.selected_entry_id = None;
-                            model.state.selected_reminder_id = None;
-                            model.state.new_reminder_date = None;
-                            model.state.selected_date = None;
-                        } else if route == CalendarRoute::Item {
-                            cx.emit(CalendarWorkspaceEvent::Navigate(CalendarRoute::Month));
-                        }
-                        cx.notify();
-                    });
-                }
-            }))
+            .key_context("CalendarPage")
+            .on_action(
+                cx.listener(|this, _: &CloseCalendarDetailsAction, window, cx| {
+                    this.step_back(window, cx);
+                }),
+            )
+            // Inputs bind Escape themselves; handle it here before the shell does.
+            .on_action(cx.listener(|this, _: &InputEscape, window, cx| this.step_back(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &SaveCalendarDetailsAction, window, cx| {
+                    this.workspace
+                        .update(cx, |model, cx| model.save_open_details(window, cx));
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectPreviousCalendarDayAction, window, cx| {
+                    this.move_day(-1, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectNextCalendarDayAction, window, cx| {
+                    this.move_day(1, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectPreviousCalendarWeekAction, window, cx| {
+                    this.move_day(-7, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectNextCalendarWeekAction, window, cx| {
+                    this.move_day(7, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &OpenCalendarDayAction, window, cx| {
+                    this.open_day(window, cx)
+                }),
+            )
             .relative()
             .size_full()
             .min_w_0()
@@ -296,15 +356,17 @@ impl CalendarWorkspace {
                     .h_full()
                     .min_h_0()
                     .min_w_0()
+                    .relative()
                     .child(
                         v_flex()
+                            .id("calendar-month-scroll")
                             .size_full()
-                            .gap_4()
-                            .p_4()
-                            .child(grid)
-                            .overflow_y_scrollbar()
-                            .id("calendar-month-scroll"),
-                    ),
+                            .overflow_y_scroll()
+                            .lock_scroll_axis()
+                            .track_scroll(&self.state.month_scroll)
+                            .child(v_flex().flex_none().w_full().min_h_full().p_4().child(grid)),
+                    )
+                    .vertical_scrollbar(&self.state.month_scroll),
             )
             .when(!self.route_narrow(CalendarRoute::Month), |this| {
                 if self.state.selected_entry_id.is_some()
@@ -1049,29 +1111,35 @@ impl CalendarWorkspace {
             .into_any_element()
     }
 
-    pub(super) fn render_draft_status(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_draft_status(
+        &self,
+        dirty: bool,
+        saving: bool,
+        discard: fn(&mut Self, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         h_flex()
             .gap_2()
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(if self.selected_dirty(cx) {
+                    .child(if dirty {
                         "Unsaved changes"
                     } else {
                         "All changes saved"
                     }),
             )
-            .when(self.selected_dirty(cx), |this| {
+            .when(dirty, |this| {
                 this.child(
                     Button::new("calendar-discard")
                         .label("Discard")
                         .ghost()
                         .small()
-                        .disabled(self.selected_saving())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.discard_entry(window, cx)),
-                        ),
+                        .disabled(saving)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            discard(this, window, cx);
+                        })),
                 )
             })
             .into_any_element()

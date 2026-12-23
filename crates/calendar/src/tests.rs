@@ -1029,3 +1029,396 @@ fn calendar_save_and_recurrence_complete_after_selection_changes(cx: &mut TestAp
     );
     assert_eq!(snapshot.recurring.len(), 1);
 }
+
+struct ReminderHarness {
+    model: Entity<CalendarWorkspace>,
+    service: Arc<TestCalendarService>,
+    window: gpui_kit::AnyWindowHandle,
+}
+
+impl ReminderHarness {
+    fn new(cx: &mut TestAppContext) -> Self {
+        let reminder = |id, title: &str| super::CalendarReminderRecord {
+            id,
+            title: title.into(),
+            date: "2026-09-14".into(),
+        };
+        let service = TestCalendarService::in_memory(CalendarSnapshot {
+            reminders: vec![reminder(1, "Water plants"), reminder(2, "Call home")],
+            ..Default::default()
+        });
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys([
+                gpui_kit::KeyBinding::new(
+                    "left",
+                    super::SelectPreviousCalendarDayAction,
+                    Some("CalendarPage"),
+                ),
+                gpui_kit::KeyBinding::new(
+                    "right",
+                    super::SelectNextCalendarDayAction,
+                    Some("CalendarPage"),
+                ),
+                gpui_kit::KeyBinding::new(
+                    "up",
+                    super::SelectPreviousCalendarWeekAction,
+                    Some("CalendarPage"),
+                ),
+                gpui_kit::KeyBinding::new(
+                    "down",
+                    super::SelectNextCalendarWeekAction,
+                    Some("CalendarPage"),
+                ),
+                gpui_kit::KeyBinding::new(
+                    "enter",
+                    super::OpenCalendarDayAction,
+                    Some("CalendarPage"),
+                ),
+                gpui_kit::KeyBinding::new(
+                    "escape",
+                    super::CloseCalendarDetailsAction,
+                    Some("CalendarPage"),
+                ),
+                gpui_kit::KeyBinding::new(
+                    "ctrl-enter",
+                    super::SaveCalendarDetailsAction,
+                    Some("CalendarPage"),
+                ),
+            ]);
+        });
+        let mut workspace = None;
+        let window = cx.add_window(|window, cx| {
+            let model = cx.new(|cx| CalendarWorkspace::new(None, service.clone(), window, cx));
+            model.update(cx, |model, cx| {
+                model.state.month = NaiveDate::from_ymd_opt(2026, 9, 1).expect("date");
+                model.refresh(window, cx);
+            });
+            workspace = Some(model.clone());
+            let page = cx.new(|cx| CalendarPage::new(model, CalendarRoute::Month, cx));
+            gpui_kit::component::Root::new(page, window, cx)
+        });
+        Self {
+            model: workspace.expect("workspace"),
+            service,
+            window: window.into(),
+        }
+    }
+
+    fn settle(&self, cx: &mut VisualTestContext) {
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    }
+
+    fn press(&self, keys: &str, cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes(keys);
+        self.settle(cx);
+    }
+
+    fn click(&self, selector: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), Default::default());
+        self.settle(cx);
+    }
+
+    fn saved_titles(&self) -> Vec<String> {
+        let snapshot = self.service.snapshot.lock().expect("service state");
+        snapshot
+            .reminders
+            .iter()
+            .map(|reminder| reminder.title.clone())
+            .collect()
+    }
+
+    fn dirty(&self, cx: &mut VisualTestContext) -> bool {
+        cx.update(|_, cx| self.model.read(cx).reminder_dirty(cx))
+    }
+}
+
+#[gpui_kit::test]
+fn reminder_is_edited_saved_and_closed_from_the_keyboard(cx: &mut TestAppContext) {
+    let harness = ReminderHarness::new(cx);
+    let cx = &mut VisualTestContext::from_window(harness.window, cx);
+    cx.simulate_resize(size(px(1400.), px(700.)));
+    harness.settle(cx);
+
+    harness.click("calendar-reminder-1-2026-09-14", cx);
+    assert!(
+        !harness.dirty(cx),
+        "an untouched reminder has nothing to save"
+    );
+
+    cx.simulate_input("!");
+    harness.settle(cx);
+    assert!(harness.dirty(cx), "opening a reminder must focus its title");
+    harness.press("enter", cx);
+    assert_eq!(harness.saved_titles().len(), 2);
+    assert!(
+        harness
+            .saved_titles()
+            .iter()
+            .any(|title| title.contains("Water plants") && title.contains('!'))
+    );
+    assert!(!harness.dirty(cx), "saving must clear the unsaved state");
+
+    harness.press("escape", cx);
+    harness.model.read_with(cx, |model, _| {
+        assert!(!model.reminder_open());
+        assert!(model.state.selected_date.is_some(), "one level at a time");
+    });
+    harness.press("escape", cx);
+    harness
+        .model
+        .read_with(cx, |model, _| assert!(model.state.selected_date.is_none()));
+}
+
+#[gpui_kit::test]
+fn new_reminder_needs_a_title_before_enter_adds_it(cx: &mut TestAppContext) {
+    let harness = ReminderHarness::new(cx);
+    let cx = &mut VisualTestContext::from_window(harness.window, cx);
+    cx.simulate_resize(size(px(1400.), px(700.)));
+    harness.settle(cx);
+    cx.update(|window, cx| {
+        harness.model.update(cx, |model, cx| {
+            model.create_calendar_reminder("2026-09-20".into(), window, cx)
+        })
+    });
+    harness.settle(cx);
+
+    harness.press("enter", cx);
+    assert_eq!(harness.saved_titles().len(), 2);
+    harness
+        .model
+        .read_with(cx, |model, _| assert!(model.state.reminder_error.is_some()));
+
+    cx.simulate_input("Pay rent");
+    harness.settle(cx);
+    harness
+        .model
+        .read_with(cx, |model, _| assert!(model.state.reminder_error.is_none()));
+    harness.press("enter", cx);
+    assert_eq!(harness.saved_titles()[2], "Pay rent");
+    harness.press("enter", cx);
+    assert_eq!(
+        harness.saved_titles().len(),
+        3,
+        "Enter must not duplicate it"
+    );
+}
+
+#[gpui_kit::test]
+fn save_button_follows_edits_and_keeps_the_keyboard_working(cx: &mut TestAppContext) {
+    let harness = ReminderHarness::new(cx);
+    let cx = &mut VisualTestContext::from_window(harness.window, cx);
+    cx.simulate_resize(size(px(1400.), px(700.)));
+    harness.settle(cx);
+    harness.click("calendar-reminder-1-2026-09-14", cx);
+
+    let saves = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = saves.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&harness.model, move |_, event, _| {
+            if matches!(event, CalendarWorkspaceEvent::ReminderCommitted) {
+                counter.set(counter.get() + 1);
+            }
+        })
+        .detach()
+    });
+    harness.click("save-calendar-reminder", cx);
+    assert_eq!(saves.get(), 0, "Save is disabled without changes");
+
+    cx.update(|window, cx| {
+        harness.model.update(cx, |model, cx| {
+            model.state.detail_title_input.update(cx, |input, cx| {
+                input.set_value("Water the garden", window, cx)
+            })
+        })
+    });
+    harness.settle(cx);
+    harness.click("save-calendar-reminder", cx);
+    assert_eq!(saves.get(), 1);
+    assert!(harness.saved_titles().contains(&"Water the garden".into()));
+
+    harness.press("escape", cx);
+    harness.model.read_with(cx, |model, _| {
+        assert!(
+            !model.reminder_open(),
+            "Escape must work after a click on Save"
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn picked_reminder_date_is_saved_with_enter(cx: &mut TestAppContext) {
+    let harness = ReminderHarness::new(cx);
+    let cx = &mut VisualTestContext::from_window(harness.window, cx);
+    cx.simulate_resize(size(px(1400.), px(700.)));
+    harness.settle(cx);
+    harness.click("calendar-reminder-1-2026-09-14", cx);
+
+    harness.press("tab", cx);
+    harness.press("backspace", cx);
+    harness.press("ctrl-enter", cx);
+    harness.model.read_with(cx, |model, _| {
+        assert_eq!(
+            model.state.reminder_error.as_deref(),
+            Some("Choose a date for this reminder")
+        )
+    });
+
+    cx.update(|window, cx| {
+        let picker = harness.model.read(cx).state.detail_due_picker.clone();
+        let date = super::Date::Single(super::parse_calendar_date(Some("2026-09-18")));
+        picker.update(cx, |picker, cx| {
+            picker.set_date(date, window, cx);
+            cx.emit(super::DatePickerEvent::Change(picker.date_time()));
+        });
+    });
+    harness.settle(cx);
+    harness.press("enter", cx);
+    let snapshot = harness.service.snapshot.lock().expect("service state");
+    assert_eq!(snapshot.reminders[0].date, "2026-09-18");
+    drop(snapshot);
+
+    harness.press("tab", cx);
+    harness.press("escape", cx);
+    harness.model.read_with(cx, |model, _| {
+        assert!(
+            !model.reminder_open(),
+            "Escape must work from a closed picker"
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn finishing_a_save_leaves_a_newly_opened_reminder_alone(cx: &mut TestAppContext) {
+    let harness = ReminderHarness::new(cx);
+    let cx = &mut VisualTestContext::from_window(harness.window, cx);
+    cx.simulate_resize(size(px(1400.), px(700.)));
+    harness.settle(cx);
+    cx.update(|window, cx| {
+        harness.model.update(cx, |model, cx| {
+            model.open_calendar_reminder(1, window, cx);
+            model
+                .state
+                .detail_title_input
+                .update(cx, |input, cx| input.set_value("Edited", window, cx));
+            model.save_open_details(window, cx);
+            model.open_calendar_reminder(2, window, cx);
+        })
+    });
+    harness.settle(cx);
+    harness.model.read_with(cx, |model, _| {
+        assert_eq!(model.state.selected_reminder_id, Some(2))
+    });
+    assert_eq!(harness.saved_titles(), ["Edited", "Call home"]);
+}
+
+#[gpui_kit::test]
+fn arrow_keys_move_between_days_and_enter_opens_one(cx: &mut TestAppContext) {
+    let harness = ReminderHarness::new(cx);
+    let cx = &mut VisualTestContext::from_window(harness.window, cx);
+    cx.simulate_resize(size(px(1400.), px(700.)));
+    harness.settle(cx);
+    let selected = |cx: &mut VisualTestContext| {
+        harness.model.read_with(cx, |model, _| {
+            model.state.selected_date.map(|day| day.to_string())
+        })
+    };
+
+    harness.click("calendar-day-2026-09-08", cx);
+    harness.press("left", cx);
+    assert_eq!(selected(cx).as_deref(), Some("2026-09-07"));
+    harness.press("down", cx);
+    assert_eq!(selected(cx).as_deref(), Some("2026-09-14"));
+
+    harness.press("enter", cx);
+    harness.model.read_with(cx, |model, _| {
+        assert_eq!(model.state.selected_reminder_id, Some(1))
+    });
+    harness.press("left right up down", cx);
+    assert_eq!(
+        selected(cx).as_deref(),
+        Some("2026-09-14"),
+        "arrows belong to the title while it is focused"
+    );
+
+    harness.press("escape right enter", cx);
+    harness.model.read_with(cx, |model, _| {
+        assert_eq!(model.state.new_reminder_date.as_deref(), Some("2026-09-15"))
+    });
+
+    harness.press("escape down down down", cx);
+    assert_eq!(selected(cx).as_deref(), Some("2026-10-06"));
+    harness.model.read_with(cx, |model, _| {
+        assert_eq!(model.state.month.to_string(), "2026-10-01")
+    });
+}
+
+#[gpui_kit::test]
+fn first_arrow_selects_a_day_in_the_visible_month(cx: &mut TestAppContext) {
+    let harness = ReminderHarness::new(cx);
+    let cx = &mut VisualTestContext::from_window(harness.window, cx);
+    cx.simulate_resize(size(px(1400.), px(700.)));
+    harness.settle(cx);
+    cx.update(|window, cx| {
+        harness.model.update(cx, |model, cx| {
+            model.state.month = NaiveDate::from_ymd_opt(2001, 5, 1).expect("date");
+            model.focus_page(window, cx);
+        })
+    });
+    harness.press("right", cx);
+    harness.model.read_with(cx, |model, _| {
+        assert_eq!(
+            model.state.selected_date,
+            NaiveDate::from_ymd_opt(2001, 5, 1)
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn arrow_selection_stays_visible_and_in_the_month_when_narrow(cx: &mut TestAppContext) {
+    let harness = ReminderHarness::new(cx);
+    let cx = &mut VisualTestContext::from_window(harness.window, cx);
+    cx.simulate_resize(size(px(800.), px(420.)));
+    harness.settle(cx);
+    let navigations = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = navigations.clone();
+    cx.update(|window, cx| {
+        cx.subscribe(&harness.model, move |_, event, _| {
+            if matches!(event, CalendarWorkspaceEvent::Navigate(CalendarRoute::Item)) {
+                counter.set(counter.get() + 1);
+            }
+        })
+        .detach();
+        harness.model.update(cx, |model, cx| {
+            model.state.selected_date = NaiveDate::from_ymd_opt(2026, 9, 1);
+            model.focus_page(window, cx);
+            cx.notify();
+        })
+    });
+    harness.settle(cx);
+
+    let assert_visible = |selector: &'static str, cx: &mut VisualTestContext| {
+        let viewport = cx
+            .debug_bounds("calendar-month-scroll-owner")
+            .expect("viewport");
+        let cell = cx.debug_bounds(selector).expect(selector);
+        assert!(
+            cell.top() >= viewport.top() - px(1.) && cell.bottom() <= viewport.bottom() + px(1.),
+            "{selector} {cell:?} must be inside {viewport:?}"
+        );
+    };
+    harness.press("down down down down", cx);
+    harness.settle(cx);
+    assert_visible("calendar-day-2026-09-29", cx);
+    harness.press("up up up up", cx);
+    harness.settle(cx);
+    assert_visible("calendar-day-2026-09-01", cx);
+
+    assert_eq!(navigations.get(), 0, "moving must not leave the month");
+    harness.press("enter", cx);
+    assert_eq!(navigations.get(), 1);
+}

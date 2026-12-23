@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::canvas;
 use gpui_kit::component::date_picker::DatePicker;
 
 impl CalendarWorkspace {
@@ -57,7 +58,8 @@ impl CalendarWorkspace {
                 let entry_id = entry.entry_id;
                 let selected = self.state.selected_entry_id == Some(entry_id);
                 let accent = match entry.workflow_role {
-                    CalendarListRole::Neutral => theme.primary,
+                    // Primary is reserved for today and the selected day.
+                    CalendarListRole::Neutral => theme.foreground,
                     CalendarListRole::Done => theme.success,
                     CalendarListRole::Cancelled => theme.danger,
                 };
@@ -135,6 +137,8 @@ impl CalendarWorkspace {
             let overflow_count = day_rows.len().saturating_sub(2);
             let mut cell = v_flex()
                 .id(SharedString::from(format!("calendar-day-{day}")))
+                .debug_selector(move || format!("calendar-day-{day}"))
+                .relative()
                 .flex_1()
                 .min_h(px(72.))
                 .min_w_0()
@@ -176,8 +180,9 @@ impl CalendarWorkspace {
                                     .py_0p5()
                                     .rounded_sm()
                                     .text_xs()
-                                    .bg(theme.primary.opacity(0.16))
-                                    .text_color(theme.primary)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .bg(theme.primary)
+                                    .text_color(theme.primary_foreground)
                                     .child("Today"),
                             )
                         }),
@@ -195,6 +200,23 @@ impl CalendarWorkspace {
                         this.reschedule_calendar_entry(info.entry_id, day.to_string(), window, cx);
                     }),
                 );
+
+            if self.state.reveal_day == Some(day) {
+                let workspace = cx.weak_entity();
+                cell = cell.child(
+                    canvas(
+                        move |bounds, _, cx| {
+                            workspace
+                                .update(cx, |this, cx| this.reveal_day_cell(bounds, cx))
+                                .ok();
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                );
+            }
 
             for row in day_rows.into_iter().take(2) {
                 cell = cell.child(row);
@@ -501,8 +523,8 @@ impl CalendarWorkspace {
                             .ghost()
                             .compact()
                             .tooltip("Close item details")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_calendar_entry(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_calendar_entry(window, cx);
                                 if this.route_narrow(CalendarRoute::Month) {
                                     cx.emit(CalendarWorkspaceEvent::Back);
                                 }
@@ -602,7 +624,12 @@ impl CalendarWorkspace {
             .border_b_1()
             .border_color(theme.border.opacity(0.72))
             .child(self.render_calendar_detail_header(entry_id, cx))
-            .child(self.render_draft_status(cx))
+            .child(self.render_draft_status(
+                self.selected_dirty(cx),
+                self.selected_saving(),
+                Self::discard_entry,
+                cx,
+            ))
             .child(
                 div()
                     .text_xs()
@@ -663,9 +690,9 @@ impl CalendarWorkspace {
                             })
                             .primary()
                             .small()
-                            .disabled(self.selected_saving())
+                            .disabled(self.selected_saving() || !self.selected_dirty(cx))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_calendar_entry(window, cx);
+                                this.save_open_details(window, cx);
                             })),
                     ),
             )
@@ -692,6 +719,9 @@ impl CalendarWorkspace {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let reminder_id = reminder.map(|reminder| reminder.id);
+        let saving = self.state.saving_reminder;
+        let dirty = self.reminder_dirty(cx);
+        let can_save = !saving && dirty && !self.reminder_draft(cx).0.is_empty();
         v_flex()
             .id("calendar-reminder-details")
             .debug_selector(|| "calendar-reminder-details".into())
@@ -713,14 +743,17 @@ impl CalendarWorkspace {
                             .ghost()
                             .compact()
                             .tooltip("Close reminder details")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_calendar_entry(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_calendar_entry(window, cx);
                                 if this.route_narrow(CalendarRoute::Month) {
                                     cx.emit(CalendarWorkspaceEvent::Back);
                                 }
                             })),
                     ),
             )
+            .when(reminder_id.is_some(), |this| {
+                this.child(self.render_draft_status(dirty, saving, Self::discard_reminder, cx))
+            })
             .child(
                 div()
                     .text_xs()
@@ -752,16 +785,19 @@ impl CalendarWorkspace {
                     .gap_2()
                     .child(
                         Button::new("save-calendar-reminder")
-                            .label(if self.state.saving_reminder {
+                            .debug_selector(|| "save-calendar-reminder".into())
+                            .label(if saving {
                                 "Saving..."
-                            } else {
+                            } else if reminder_id.is_some() {
                                 "Save reminder"
+                            } else {
+                                "Add reminder"
                             })
                             .primary()
                             .small()
-                            .disabled(self.state.saving_reminder)
+                            .disabled(!can_save)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_calendar_reminder(window, cx);
+                                this.save_open_details(window, cx);
                             })),
                     )
                     .when_some(reminder_id, |this, reminder_id| {
@@ -770,7 +806,7 @@ impl CalendarWorkspace {
                                 .label("Delete")
                                 .outline()
                                 .small()
-                                .disabled(self.state.saving_reminder)
+                                .disabled(saving)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.delete_calendar_reminder(reminder_id, window, cx);
                                 })),

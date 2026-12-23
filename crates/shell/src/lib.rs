@@ -46,6 +46,11 @@ use board::{BoardTemplatePicker, BoardTemplatePickerEvent, BoardView, BoardViewE
 use calendar::{
     CalendarPage, CalendarRoute, CalendarService, CalendarWorkspace, CalendarWorkspaceEvent,
 };
+pub use calendar::{
+    CloseCalendarDetailsAction, OpenCalendarDayAction, SaveCalendarDetailsAction,
+    SelectNextCalendarDayAction, SelectNextCalendarWeekAction, SelectPreviousCalendarDayAction,
+    SelectPreviousCalendarWeekAction,
+};
 use command_palette::{CommandPaletteEvent, CommandPaletteView};
 use document_editor::{
     DEFAULT_NOTE, DocumentEditorEvent, DocumentEditorView, DocumentKind, SaveState,
