@@ -549,7 +549,8 @@ mod tests {
         BoardView,
         model::{BoardCardState, BoardLabel, BoardListState},
     };
-    use gpui_kit::component::v_flex;
+    use crate::{action::*, state::BoardSelection};
+    use gpui_kit::component::{Theme, scroll::ScrollbarMode, v_flex};
     use gpui_kit::{
         Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, ScrollDelta,
         ScrollEvent, ScrollHandle, Styled, TestAppContext, VisualTestContext, Window, div, point,
@@ -568,10 +569,11 @@ mod tests {
     }
 
     impl Render for ListEntriesViewportTest {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             v_flex().size_full().child(list_entries_viewport(
                 1,
                 &self.scroll_handle,
+                None,
                 (0usize..30)
                     .map(|index| {
                         div()
@@ -581,6 +583,7 @@ mod tests {
                             .into_any_element()
                     })
                     .collect(),
+                cx,
             ))
         }
     }
@@ -913,7 +916,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn list_scrollbar_stays_aligned_with_entries_viewport_at_bottom(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::component::init);
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+            Theme::global_mut(cx).scrollbar_mode = ScrollbarMode::Always;
+        });
         let scroll_handle = ScrollHandle::new();
         let test_scroll_handle = scroll_handle.clone();
         let (_, cx) = cx.add_window_view(move |_, _| ListEntriesViewportTest { scroll_handle });
@@ -942,6 +948,97 @@ mod tests {
             after, viewport,
             "list scrollbar must cover the entries viewport"
         );
+    }
+
+    #[gpui_kit::test]
+    fn list_scrollbar_is_hidden_unless_always_shown(cx: &mut TestAppContext) {
+        for mode in [ScrollbarMode::Scrolling, ScrollbarMode::Hover] {
+            cx.update(|cx| {
+                gpui_kit::component::init(cx);
+                Theme::global_mut(cx).scrollbar_mode = mode;
+            });
+            let scroll_handle = ScrollHandle::new();
+            let (_, cx) = cx.add_window_view(move |_, _| ListEntriesViewportTest { scroll_handle });
+            let cx: &mut VisualTestContext = cx;
+            cx.simulate_resize(size(px(320.), px(400.)));
+            draw(cx);
+            assert!(cx.debug_bounds("scrollbar-overlay").is_none());
+        }
+    }
+
+    fn assert_entry_visible(handle: &ScrollHandle, index: usize) {
+        let viewport = handle.bounds();
+        let entry = handle.bounds_for_item(index).expect("entry bounds");
+        assert!(entry.top() + handle.offset().y >= viewport.top() - px(1.));
+        assert!(entry.bottom() + handle.offset().y <= viewport.bottom() + px(1.));
+    }
+
+    #[gpui_kit::test]
+    fn keyboard_selection_scrolls_entries_and_lists_into_view(cx: &mut TestAppContext) {
+        let (_runtime, view, mut cx) = open_board_with_tall_lists(cx, 4, 800.);
+        let (first_list, last_list, board_handle) = view.read_with(&cx, |board, _| {
+            (
+                board.list_scroll_handle(1),
+                board.list_scroll_handle(4),
+                board.board_scroll_handle.clone(),
+            )
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |board, cx| {
+                board.focus_handle.focus(window, cx);
+                board.select_list(1, cx);
+            });
+        });
+        draw(&mut cx);
+
+        for _ in 0..30 {
+            cx.dispatch_action(SelectBoardDownAction);
+        }
+        draw(&mut cx);
+        assert!(first_list.offset().y < px(0.));
+        assert_entry_visible(&first_list, 29);
+
+        for _ in 0..3 {
+            cx.dispatch_action(SelectBoardRightAction);
+        }
+        draw(&mut cx);
+        view.read_with(&cx, |board, _| {
+            assert_eq!(
+                board.selection,
+                Some(BoardSelection::Entry {
+                    list_id: 4,
+                    entry_id: 4029
+                })
+            );
+        });
+        assert!(board_handle.offset().x < px(0.));
+        assert_entry_visible(&last_list, 29);
+
+        for _ in 0..29 {
+            cx.dispatch_action(SelectBoardUpAction);
+        }
+        draw(&mut cx);
+        assert_entry_visible(&last_list, 0);
+    }
+
+    #[gpui_kit::test]
+    fn revealing_a_linked_card_scrolls_its_list(cx: &mut TestAppContext) {
+        let (runtime, view, mut cx) = open_board_with_tall_lists(cx, 1, 1200.);
+        let _guard = runtime.enter();
+        let handle = view.read_with(&cx, |board, _| board.list_scroll_handle(1));
+        cx.update(|window, cx| {
+            view.update(cx, |board, cx| {
+                board.mutation.loaded_generation = Some(board.mutation.load_request.generation());
+                board.pending_reveal_target = Some(workspace::WorkspaceNavigationTarget::Board {
+                    board_id: 1,
+                    list_id: None,
+                    card_id: Some(1029),
+                });
+                assert!(board.apply_pending_reveal(window, cx));
+            });
+        });
+        draw(&mut cx);
+        assert_entry_visible(&handle, 29);
     }
 
     #[gpui_kit::test]

@@ -703,6 +703,8 @@ impl BoardView {
                 return false;
             }
             self.open_entry_dialog(card_id, window, cx);
+            self.ensure_list_scroll_handles();
+            self.scroll_entry_into_view(resolved_list_id, card_id);
         }
         self.board_scroll_handle.scroll_to_item(list_index);
         self.revealed_list_id = Some(resolved_list_id);

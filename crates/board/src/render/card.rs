@@ -34,6 +34,7 @@ impl BoardView {
             self.filters.is_active() || self.properties.active_view_config.sort.is_some();
 
         let mut entries = Vec::new();
+        let mut selected_index = None;
         let mut matching_entries = card
             .entries
             .iter()
@@ -50,6 +51,14 @@ impl BoardView {
         }
 
         for entry in matching_entries {
+            if self.selection
+                == Some(BoardSelection::Entry {
+                    list_id: card_id,
+                    entry_id: entry.id,
+                })
+            {
+                selected_index = Some(entries.len());
+            }
             entries.push(
                 self.render_entry_card(entry, board_id, card_id, !cards_are_filterable, cx)
                     .into_any_element(),
@@ -110,7 +119,9 @@ impl BoardView {
             .child(list_entries_viewport(
                 card_id,
                 &entries_scroll_handle,
+                selected_index,
                 entries,
+                cx,
             ))
             .when(cards_are_filterable && !has_matching_cards, |this| {
                 this.child(
@@ -561,7 +572,9 @@ impl BoardView {
 pub(super) fn list_entries_viewport(
     card_id: u32,
     scroll_handle: &ScrollHandle,
+    selected_index: Option<usize>,
     entries: Vec<AnyElement>,
+    cx: &App,
 ) -> AnyElement {
     v_flex()
         .relative()
@@ -579,14 +592,73 @@ pub(super) fn list_entries_viewport(
                 .track_scroll(scroll_handle)
                 .children(entries),
         )
-        .vertical_scrollbar(scroll_handle)
+        .child(entries_overflow_fade(
+            scroll_handle.clone(),
+            selected_index,
+            cx.theme().secondary,
+        ))
+        .when(cx.theme().scrollbar_mode == ScrollbarMode::Always, |this| {
+            this.vertical_scrollbar(scroll_handle)
+        })
         .into_any_element()
+}
+
+/// Hints at entries below the fold. Overflow is read during paint because the
+/// scroll geometry is only known once the entries have been laid out.
+fn entries_overflow_fade(
+    scroll_handle: ScrollHandle,
+    selected_index: Option<usize>,
+    background: Hsla,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let selected_bottom = selected_index
+                .and_then(|index| scroll_handle.bounds_for_item(index))
+                .map(|entry| entry.bottom() + scroll_handle.offset().y);
+            if shows_overflow_fade(
+                scroll_handle.offset().y,
+                scroll_handle.max_offset().y,
+                bounds,
+                selected_bottom,
+            ) {
+                window.paint_quad(fill(
+                    bounds,
+                    linear_gradient(
+                        180.,
+                        linear_color_stop(background.opacity(0.), 0.),
+                        linear_color_stop(background, 1.),
+                    ),
+                ));
+            }
+        },
+    )
+    .absolute()
+    .bottom_0()
+    .left_0()
+    .right_0()
+    .h_6()
+}
+
+/// The fade yields to a selected entry ending inside it, so that keyboard
+/// navigation never dims the selection it just revealed.
+fn shows_overflow_fade(
+    offset: Pixels,
+    max_offset: Pixels,
+    fade: Bounds<Pixels>,
+    selected_bottom: Option<Pixels>,
+) -> bool {
+    let has_entries_below = max_offset + offset > px(1.);
+    let covers_selection = selected_bottom
+        .is_some_and(|bottom| bottom > fade.top() && bottom <= fade.bottom() + px(1.));
+    has_entries_below && !covers_selection
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{accepts_entry_card_drop, accepts_list_header_drop};
+    use super::{accepts_entry_card_drop, accepts_list_header_drop, shows_overflow_fade};
     use gpui_kit::component::IconName;
+    use gpui_kit::{Bounds, point, px, size};
     use workspace::{WorkspaceDragInfo, WorkspaceDragKind};
 
     fn workspace_drag(kind: WorkspaceDragKind) -> WorkspaceDragInfo {
@@ -597,6 +669,19 @@ mod tests {
             "From workspace",
             IconName::File,
         )
+    }
+
+    #[test]
+    fn overflow_fade_shows_only_with_entries_below_and_never_over_the_selection() {
+        let fade = Bounds::new(point(px(0.), px(376.)), size(px(300.), px(24.)));
+
+        assert!(!shows_overflow_fade(px(0.), px(0.), fade, None));
+        assert!(shows_overflow_fade(px(0.), px(200.), fade, None));
+        assert!(shows_overflow_fade(px(-100.), px(200.), fade, None));
+        assert!(!shows_overflow_fade(px(-200.), px(200.), fade, None));
+        assert!(!shows_overflow_fade(px(0.), px(200.), fade, Some(px(400.))));
+        assert!(shows_overflow_fade(px(0.), px(200.), fade, Some(px(300.))));
+        assert!(shows_overflow_fade(px(0.), px(200.), fade, Some(px(450.))));
     }
 
     #[test]

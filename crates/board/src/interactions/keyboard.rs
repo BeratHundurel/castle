@@ -253,6 +253,7 @@ impl BoardView {
             return;
         };
         self.update_selection(Some(next), cx);
+        self.scroll_selection_into_view();
     }
 
     fn move_selection_horizontally(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -263,6 +264,7 @@ impl BoardView {
                 .first()
                 .map(|list| BoardSelection::List(list.id));
             self.update_selection(first_list, cx);
+            self.scroll_selection_into_view();
             return;
         };
         let Some(current_list_index) = self
@@ -303,6 +305,35 @@ impl BoardView {
             }
         };
         self.update_selection(next_selection, cx);
+        self.scroll_selection_into_view();
+    }
+
+    fn scroll_selection_into_view(&self) {
+        let Some(list_id) = self.selected_list_id() else {
+            return;
+        };
+        if let Some(list_index) = self.data.lists.iter().position(|list| list.id == list_id) {
+            self.board_scroll_handle.scroll_to_item(list_index);
+        }
+        if let Some(BoardSelection::Entry { entry_id, .. }) = self.selection {
+            self.scroll_entry_into_view(list_id, entry_id);
+        }
+    }
+
+    pub(crate) fn scroll_entry_into_view(&self, list_id: u32, entry_id: u32) {
+        let entry_index = self
+            .data
+            .lists
+            .iter()
+            .find(|list| list.id == list_id)
+            .and_then(|list| {
+                visible_entry_ids(self, list)
+                    .iter()
+                    .position(|id| *id == entry_id)
+            });
+        if let Some(entry_index) = entry_index {
+            self.list_scroll_handle(list_id).scroll_to_item(entry_index);
+        }
     }
 }
 

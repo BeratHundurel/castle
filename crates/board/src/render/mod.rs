@@ -9,7 +9,7 @@ use gpui_kit::component::{
     menu::DropdownMenu as _,
     notification::Notification,
     popover::Popover,
-    scroll::ScrollableElement as _,
+    scroll::{ScrollableElement as _, ScrollbarMode},
     text::{TextView, TextViewStyle},
     v_flex,
 };
