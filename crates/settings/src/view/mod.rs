@@ -13,7 +13,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Axis, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StyleRefinement, Styled, Subscription, Window, div,
+    ParentElement, Rems, SharedString, StyleRefinement, Styled, Subscription, Window, div,
     prelude::FluentBuilder as _, px, rems,
 };
 
@@ -35,6 +35,7 @@ const SETTINGS_SIDEBAR_WIDE_WIDTH: f32 = 272.0;
 const SETTINGS_SIDEBAR_MEDIUM_WIDTH: f32 = 240.0;
 const SETTINGS_SIDEBAR_NARROW_WIDTH: f32 = 208.0;
 const SETTINGS_SIDEBAR_HORIZONTAL_PADDING: f32 = 24.0;
+const SETTINGS_SIDEBAR_FOOTER_HEIGHT: Rems = rems(3.0625);
 const SETTINGS_PICKER_WIDTH: f32 = 360.0;
 const THEME_SEARCH_PLACEHOLDER: &str = "Search themes...";
 const FONT_SEARCH_PLACEHOLDER: &str = "Search fonts...";
@@ -311,27 +312,12 @@ impl SettingsView {
                                     }
                                 })
                                 .size_full()
-                                .relative()
-                                .overflow_hidden()
-                                .child(
-                                    Settings::new("castle-settings")
-                                        .with_size(Size::Medium)
-                                        .with_group_variant(GroupBoxVariant::Fill)
-                                        .sidebar_width(px(sidebar_width))
-                                        .sidebar_size_range(px(sidebar_width)..px(sidebar_width))
-                                        .sidebar_style(&settings_sidebar_style(
-                                            *cx.theme().tokens.background,
-                                            cx.theme().border,
-                                        ))
-                                        .header_style(&settings_header_style(sidebar_width))
-                                        .pages(setting_pages(settings.clone(), cx)),
-                                )
-                                .child(settings_sidebar_footer(
+                                .child(settings_panel(
+                                    setting_pages(settings.clone(), cx),
                                     close_settings,
                                     open_settings_file,
                                     sidebar_width,
-                                    *cx.theme().tokens.background,
-                                    cx.theme().border,
+                                    cx,
                                 )),
                         )
                     }
@@ -486,14 +472,57 @@ fn settings_sidebar_width(dialog_width: f32) -> f32 {
     }
 }
 
+fn settings_panel(
+    pages: Vec<SettingPage>,
+    close_settings: CloseSettingsDialogAction,
+    open_settings_file: OpenSettingsFileAction,
+    sidebar_width: f32,
+    cx: &App,
+) -> impl IntoElement {
+    let background = *cx.theme().tokens.background;
+    let border = cx.theme().border;
+
+    div()
+        .size_full()
+        .relative()
+        .overflow_hidden()
+        .child(
+            Settings::new("castle-settings")
+                .with_size(Size::Medium)
+                .with_group_variant(GroupBoxVariant::Fill)
+                .sidebar_width(px(sidebar_width))
+                .sidebar_size_range(px(sidebar_width)..px(sidebar_width))
+                .sidebar_style(&settings_sidebar_style(background, border))
+                .header_style(&settings_header_style(sidebar_width))
+                .pages(pages),
+        )
+        .child(settings_sidebar_footer(
+            close_settings,
+            open_settings_file,
+            sidebar_width,
+            background,
+            border,
+        ))
+}
+
 fn settings_header_style(sidebar_width: f32) -> StyleRefinement {
     let search_width = sidebar_width - SETTINGS_SIDEBAR_HORIZONTAL_PADDING;
 
-    StyleRefinement::default().w(px(search_width)).max_w_full()
+    StyleRefinement::default()
+        .w(px(search_width))
+        .max_w_full()
+        .pb_2()
 }
 
 fn settings_sidebar_style(background: gpui_kit::Hsla, border: gpui_kit::Hsla) -> StyleRefinement {
+    // The kit's sidebar fills its panel and discards padding, so it is inset
+    // to keep the end of its list above the footer laid over the panel.
     StyleRefinement::default()
+        .absolute()
+        .top_0()
+        .left_0()
+        .bottom(SETTINGS_SIDEBAR_FOOTER_HEIGHT)
+        .h_auto()
         .bg(background)
         .border_color(border)
 }
@@ -510,10 +539,12 @@ fn settings_sidebar_footer(
         .left_0()
         .bottom_0()
         .w(px(sidebar_width))
+        .h(SETTINGS_SIDEBAR_FOOTER_HEIGHT)
         .border_t_1()
         .border_color(border)
         .bg(background)
         .p_2()
+        .debug_selector(|| "settings-sidebar-footer".into())
         .child(
             Button::new("settings-open-file")
                 .debug_selector(|| "settings-open-file".into())
@@ -1416,6 +1447,70 @@ mod tests {
                 ),
             ])
         }
+    }
+
+    struct SettingsPanelHarness;
+
+    impl gpui_kit::Render for SettingsPanelHarness {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            cx: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            let pages = (0..20)
+                .map(|index| {
+                    SettingPage::new(format!("Page {index}")).group(SettingGroup::new().item(
+                        SettingItem::render(move |_, _, _| {
+                            div()
+                                .h_4()
+                                .when(index == 19, |this| {
+                                    this.debug_selector(|| "last-settings-page".into())
+                                })
+                                .into_any_element()
+                        }),
+                    ))
+                })
+                .collect();
+            settings_panel(pages, Rc::new(|_, _| {}), Rc::new(|_, _| {}), 272., cx)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn last_settings_page_is_reachable_above_the_sidebar_footer(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| {
+            let harness = cx.new(|_| SettingsPanelHarness);
+            gpui_kit::component::Root::new(harness, window, cx)
+        });
+        let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui_kit::size(px(900.), px(400.)));
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        draw(&mut cx);
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: gpui_kit::point(px(100.), px(200.)),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-10_000.))),
+            ..Default::default()
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("last-settings-page").is_none());
+
+        let footer = cx
+            .debug_bounds("settings-sidebar-footer")
+            .expect("settings sidebar footer");
+        assert_eq!(footer.bottom(), px(400.));
+        // The list ends with 12px of padding below its last 28px row.
+        cx.simulate_click(
+            gpui_kit::point(px(100.), footer.top() - px(24.)),
+            gpui_kit::Modifiers::default(),
+        );
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("last-settings-page").is_some(),
+            "scrolling to the end should bring the last page above the footer"
+        );
     }
 
     #[test]
