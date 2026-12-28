@@ -9,3 +9,11 @@ gpui-kit.workspace = true
 anyhow.workspace = true
 merman.workspace = true
 lol_html = "2.9"
+image.workspace = true
+resvg = "0.49.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+dwrote = { version = "0.11.5", default-features = false }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+ttf-parser = "0.25.1"

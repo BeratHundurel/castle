@@ -1,4 +1,4 @@
-use self::renderer::{MermaidTheme, PreparedMermaidRenderer, is_supported_diagram};
+use self::renderer::{Diagram, MermaidTheme, PreparedMermaidRenderer, is_supported_diagram};
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -8,7 +8,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle,
-    ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, ParsedSvg, RenderImage,
+    ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, RenderImage,
     SMOOTH_SVG_SCALE_FACTOR, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, Window, accesskit::Role, div, img, point,
     prelude::FluentBuilder as _, px,
@@ -59,7 +59,7 @@ enum CacheEntry {
     },
     Ready {
         generation: u64,
-        parsed: Arc<ParsedSvg>,
+        diagram: Arc<Diagram>,
         rasters: HashMap<u32, Raster>,
     },
     Failed {
@@ -151,7 +151,7 @@ enum RenderRequest {
         key: CacheKey,
         generation: u64,
         zoom: f32,
-        parsed: Arc<ParsedSvg>,
+        diagram: Arc<Diagram>,
     },
 }
 
@@ -159,7 +159,7 @@ struct CompletedRender {
     key: CacheKey,
     generation: u64,
     requested_zoom: Option<f32>,
-    value: Result<(Option<Arc<ParsedSvg>>, Raster), String>,
+    value: Result<(Option<Arc<Diagram>>, Raster), String>,
 }
 
 #[derive(Default)]
@@ -970,7 +970,6 @@ impl DocumentEditorView {
             self.mermaid.active_jobs += 1;
             self.mermaid.next_job_id = self.mermaid.next_job_id.saturating_add(1);
             let job_id = self.mermaid.next_job_id;
-            let svg_renderer = cx.svg_renderer();
             let task = cx.spawn(async move |this, cx| {
                 let result = cx
                     .background_spawn(async move {
@@ -981,22 +980,18 @@ impl DocumentEditorView {
                                 renderer,
                             } => {
                                 let value = (|| {
-                                    let svg = renderer
-                                        .render_to_svg(&key.source)
-                                        .map_err(|error| error.to_string())?;
-                                    let parsed = Arc::new(
-                                        svg_renderer
-                                            .parse_svg(svg.as_bytes())
+                                    let diagram = Arc::new(
+                                        renderer
+                                            .render(&key.source)
                                             .map_err(|error| error.to_string())?,
                                     );
                                     let raster = rasterize(
-                                        &svg_renderer,
-                                        &parsed,
+                                        &diagram,
                                         key.scale,
                                         1.0,
                                         INITIAL_RASTER_QUALITY,
                                     )?;
-                                    Ok::<_, String>((Some(parsed), raster))
+                                    Ok::<_, String>((Some(diagram), raster))
                                 })();
                                 CompletedRender {
                                     key,
@@ -1009,16 +1004,11 @@ impl DocumentEditorView {
                                 key,
                                 generation,
                                 zoom,
-                                parsed,
+                                diagram,
                             } => {
-                                let value = rasterize(
-                                    &svg_renderer,
-                                    &parsed,
-                                    key.scale,
-                                    zoom,
-                                    FINAL_RASTER_QUALITY,
-                                )
-                                .map(|raster| (None, raster));
+                                let value =
+                                    rasterize(&diagram, key.scale, zoom, FINAL_RASTER_QUALITY)
+                                        .map(|raster| (None, raster));
                                 CompletedRender {
                                     key,
                                     generation,
@@ -1080,7 +1070,7 @@ impl DocumentEditorView {
         }
         let mut quality_upgrade = None;
         match value {
-            Ok((parsed, raster)) => {
+            Ok((diagram, raster)) => {
                 self.mermaid
                     .pending_rasters
                     .remove(&(key.clone(), zoom_bits(raster.zoom)));
@@ -1088,7 +1078,7 @@ impl DocumentEditorView {
                     cx.drop_image(raster.image, None);
                     return;
                 };
-                if let Some(parsed) = parsed {
+                if let Some(diagram) = diagram {
                     if let CacheEntry::Loading {
                         generation: current,
                         fallback,
@@ -1104,7 +1094,7 @@ impl DocumentEditorView {
                                     key: key.clone(),
                                     generation,
                                     zoom,
-                                    parsed: parsed.clone(),
+                                    diagram: diagram.clone(),
                                 },
                             )
                         });
@@ -1112,7 +1102,7 @@ impl DocumentEditorView {
                         rasters.insert(zoom_bits(raster.zoom), raster);
                         *entry = CacheEntry::Ready {
                             generation,
-                            parsed,
+                            diagram,
                             rasters,
                         };
                         quality_upgrade = upgrade;
@@ -1263,7 +1253,7 @@ impl DocumentEditorView {
         };
         let Some(CacheEntry::Ready {
             generation,
-            parsed,
+            diagram,
             rasters,
         }) = self.mermaid.cache.get(&key)
         else {
@@ -1278,7 +1268,7 @@ impl DocumentEditorView {
             key,
             generation: *generation,
             zoom,
-            parsed: parsed.clone(),
+            diagram: diagram.clone(),
         });
         self.pump_mermaid_queue(cx);
     }
@@ -1383,14 +1373,13 @@ fn take_entry_raster(entry: CacheEntry, state: &mut MermaidState) -> Option<Rast
 }
 
 fn rasterize(
-    renderer: &gpui_kit::SvgRenderer,
-    parsed: &Arc<ParsedSvg>,
+    diagram: &Diagram,
     fence_scale: u16,
     zoom: f32,
     quality: f32,
 ) -> Result<Raster, String> {
-    let image = renderer
-        .render_parsed(parsed, f32::from(fence_scale) / 100.0 * zoom * quality)
+    let image = diagram
+        .rasterize(f32::from(fence_scale) / 100.0 * zoom * quality)
         .map_err(|error| error.to_string())?;
     let size = image.size(0);
     let divisor = SMOOTH_SVG_SCALE_FACTOR * zoom * quality;
@@ -1504,7 +1493,7 @@ mod tests {
     }
 
     #[test]
-    fn representative_svg_output_parses_and_rasterizes_with_gpui() {
+    fn representative_diagrams_rasterize() {
         let theme = MermaidTheme {
             font_family: "Arial, sans-serif".into(),
             background: "#ffffff".into(),
@@ -1530,24 +1519,20 @@ mod tests {
             "mindmap\n root((Castle))\n  Notes",
             "stateDiagram-v2\n[*] --> Ready",
         ];
-        let renderer = gpui_kit::SvgRenderer::new(Arc::new(()));
-        let mermaid_renderer = theme.prepare();
+        let renderer = theme.prepare();
         for source in samples {
-            let svg = mermaid_renderer
-                .render_to_svg(source)
+            let diagram = renderer
+                .render(source)
                 .unwrap_or_else(|error| panic!("failed to render {source}: {error}"));
-            let parsed = renderer
-                .parse_svg(svg.as_bytes())
-                .unwrap_or_else(|error| panic!("failed to parse {source}: {error}"));
-            let image = renderer
-                .render_parsed(&parsed, 1.0)
+            let image = diagram
+                .rasterize(1.0)
                 .unwrap_or_else(|error| panic!("failed to rasterize {source}: {error}"));
             assert!(image.size(0).width.0 > 0);
             assert!(image.size(0).height.0 > 0);
             assert!(image.size(0).width.0 < 5_000);
             assert!(image.size(0).height.0 < 5_000);
         }
-        assert!(mermaid_renderer.render_to_svg("not-a-diagram").is_err());
+        assert!(renderer.render("not-a-diagram").is_err());
     }
 
     #[test]
@@ -1568,19 +1553,13 @@ mod tests {
             accent_surfaces: vec!["#dbeafe".into(), "#ede9fe".into(), "#cffafe".into()],
         };
         let source = "flowchart LR\nA[Capture] --> B[Organize] --> C[Review] --> D[Done]";
-        let svg = theme
+        let diagram = theme
             .prepare()
-            .render_to_svg(source)
+            .render(source)
             .expect("representative Mermaid should render");
-        let renderer = gpui_kit::SvgRenderer::new(Arc::new(()));
-        let parsed = Arc::new(
-            renderer
-                .parse_svg(svg.as_bytes())
-                .expect("representative Mermaid SVG should parse"),
-        );
-        let initial = rasterize(&renderer, &parsed, 100, 1.0, INITIAL_RASTER_QUALITY)
+        let initial = rasterize(&diagram, 100, 1.0, INITIAL_RASTER_QUALITY)
             .expect("initial Mermaid raster should render");
-        let final_raster = rasterize(&renderer, &parsed, 100, 1.0, FINAL_RASTER_QUALITY)
+        let final_raster = rasterize(&diagram, 100, 1.0, FINAL_RASTER_QUALITY)
             .expect("final Mermaid raster should render");
         let initial_size = initial.image.size(0);
         let final_size = final_raster.image.size(0);

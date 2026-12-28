@@ -42,16 +42,10 @@ impl WorkflowWorkspace {
         self.mermaid_preview.error = None;
 
         let renderer = theme.prepare();
-        let svg_renderer = cx.svg_renderer();
         let task = cx.background_spawn(async move {
-            let svg = renderer
-                .render_to_svg(&source)
-                .map_err(|error| error.to_string())?;
-            let parsed = svg_renderer
-                .parse_svg(svg.as_bytes())
-                .map_err(|error| error.to_string())?;
-            let image = svg_renderer
-                .render_parsed(&parsed, 1.0)
+            let image = renderer
+                .render(&source)
+                .and_then(|diagram| diagram.rasterize(1.0))
                 .map_err(|error| error.to_string())?;
             let size = image.size(0);
             Ok::<_, String>(PreviewRaster {

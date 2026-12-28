@@ -10,6 +10,11 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod diagram;
+mod fonts;
+
+pub use diagram::Diagram;
+
 static DIAGRAM_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,15 +108,10 @@ impl MermaidTheme {
             warning: Some(self.warning.clone()),
             success: Some(self.success.clone()),
         };
-        let font_family = if self.font_family.to_ascii_lowercase().contains("sans-serif") {
-            self.font_family.clone()
-        } else {
-            format!("{}, sans-serif", self.font_family)
-        };
         let mut output = HostThemeOutput::resvg_safe_editor();
         output.scoped_css = Some(themed_shape_css(self));
         let profile = HostThemeProfile::builder()
-            .font_family(font_family)
+            .font_family(fonts::css_font_stack(&self.font_family))
             .font_size("16px")
             .roles(roles)
             .series_palette(self.chart_palette.clone())
@@ -134,6 +134,12 @@ pub struct PreparedMermaidRenderer {
 }
 
 impl PreparedMermaidRenderer {
+    /// Lays out `source` for drawing in the app.
+    pub fn render(&self, source: &str) -> Result<Diagram> {
+        Diagram::from_svg(&self.render_to_svg(source)?)
+    }
+
+    /// Renders `source` to an SVG whose labels are still text.
     pub fn render_to_svg(&self, source: &str) -> Result<String> {
         if !is_supported_diagram(source) {
             return Err(anyhow!("unsupported Mermaid diagram type"));

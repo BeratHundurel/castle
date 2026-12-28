@@ -6311,9 +6311,13 @@ name = "mermaid_renderer"
 version = "0.6.1"
 dependencies = [
  "anyhow",
+ "dwrote",
  "gpui-kit",
+ "image",
  "lol_html",
  "merman",
+ "resvg",
+ "ttf-parser",
 ]
 
 [[package]]
