@@ -1,23 +1,23 @@
 # Releasing Castle
 
-Castle releases are built by GitHub Actions for Windows x86-64 and ARM64. Each release contains standalone Castle and Castle MCP executables, an MSI installer, and SHA-256 checksums.
+Castle releases are built by GitHub Actions for Windows x86-64 and ARM64 and for Linux x86-64. Each release contains standalone Castle and Castle MCP executables, an MSI installer for Windows, and SHA-256 checksums.
 
 ## Publish a release
 
 1. Update `version` under `[workspace.package]` in `Cargo.toml`.
-2. Refresh the lockfile and verify the release build:
+2. Refresh the lockfile:
 
    ```sh
-   cargo check --workspace --all-targets
-   cargo build --locked --release --package app --bin castle
-   cargo build --locked --release --package castle-mcp --bin castle-mcp
+   cargo update --workspace
    ```
+
+   A local release build is unnecessary: the `Build` workflow already builds and packages every platform on each push to `master`. Check that its latest run passed.
 
 3. Commit the version change:
 
    ```sh
    git add Cargo.toml Cargo.lock
-   git commit -m "release: vX.Y.Z"
+   git commit -m "chore: release vX.Y.Z"
    ```
 
 4. Tag that commit and push the commit and tag:
@@ -28,9 +28,15 @@ Castle releases are built by GitHub Actions for Windows x86-64 and ARM64. Each r
    git push origin vX.Y.Z
    ```
 
-The `Release` workflow checks that the tag matches the Cargo version, builds both architectures on native GitHub runners, packages the MSI installers, and creates the GitHub release with generated release notes.
+The `Release` workflow checks that the tag matches the Cargo version, runs the same `Build` workflow for the tag, and creates the GitHub release with generated release notes.
 
-To rerun publishing for an existing tag, open **Actions → Release → Run workflow** and enter the tag. Existing assets with the same names are replaced.
+To rerun publishing for an existing tag, open **Actions → Release → Run workflow** and enter the tag. Existing assets with the same names are replaced. For tags up to v0.6.1, also select the tag under **Use workflow from**, because the current workflow expects the newer source layout.
+
+## Build caches
+
+GitHub lets a tag restore caches saved on `master`, but not caches saved by another tag. Pushes to `master` therefore fill the dependency caches and releases only read them. A release compiles its dependencies from scratch when they or the Rust toolchain changed since the last `master` build, or when the caches were unused for seven days.
+
+After changing a profile in `Cargo.toml`, bump `CACHE_PREFIX` in `.github/workflows/build.yml`; the cache key does not cover profiles.
 
 ## Version requirements
 

@@ -1,0 +1,4 @@
+# LLD ships with the Rust toolchain and links much faster than link.exe. Linux
+# already defaults to it.
+[target.'cfg(all(windows, target_env = "msvc"))']
+linker = "rust-lld.exe"

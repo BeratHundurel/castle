@@ -1,0 +1,185 @@
+name: Build
+
+# Builds and packages every release platform. Pushes to master fill the
+# dependency caches that release tags restore: a tag can read caches from the
+# default branch, but never those saved by another tag.
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - "**.md"
+      - ".agents/**"
+      - ".codex/**"
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # rust-cache does not hash the profiles in Cargo.toml. Bump this number when
+  # changing them, or every build restores unusable dependencies.
+  CACHE_PREFIX: v1-rust
+
+jobs:
+  architecture:
+    name: Architecture
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Validate crate boundaries
+        run: cargo test --locked --package test_support --test architecture
+
+  windows:
+    name: Windows ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            wix_arch: x64
+            upgrade_code: 9D111732-1765-4896-AB4C-E5C8C131B6DC
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            wix_arch: arm64
+            upgrade_code: F0A6B8F7-F15E-4E54-9B1B-3D47DA6F7021
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ${{ env.CACHE_PREFIX }}
+          shared-key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Build Castle and MCP
+        run: cargo build --locked --release --package app --package castle-mcp --target ${{ matrix.target }}
+
+      - name: Install WiX Toolset
+        run: dotnet tool install --tool-path .wix wix --version 5.0.2
+
+      - name: Install WiX UI extension
+        run: .\.wix\wix.exe extension add --global WixToolset.UI.wixext/5.0.2
+
+      - name: Package portable archives and installer
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -EQ 'app').version
+          $arch = '${{ matrix.arch }}'
+          $sourceExe = (Resolve-Path 'target/${{ matrix.target }}/release/castle.exe').Path
+          $sourceMcpExe = (Resolve-Path 'target/${{ matrix.target }}/release/castle-mcp.exe').Path
+          $sourceIcon = (Resolve-Path 'crates/app/assets/icon/castle.ico').Path
+          $sourceLicenseRtf = (Resolve-Path 'installer/License.rtf').Path
+          $dist = New-Item -ItemType Directory -Force dist
+          $installer = Join-Path $dist "castle-setup-$arch.msi"
+
+          ./scripts/package-windows-portable.ps1 -SourceExe $sourceExe -SourceMcpExe $sourceMcpExe -Architecture $arch -Destination $dist.FullName
+          .\.wix\wix.exe build installer/Castle.wxs `
+            -ext WixToolset.UI.wixext `
+            -arch '${{ matrix.wix_arch }}' `
+            -d "Version=$version" `
+            -d "SourceExe=$sourceExe" `
+            -d "SourceMcpExe=$sourceMcpExe" `
+            -d "SourceIcon=$sourceIcon" `
+            -d "SourceLicenseRtf=$sourceLicenseRtf" `
+            -d 'UpgradeCode=${{ matrix.upgrade_code }}' `
+            -pdbtype none `
+            -o $installer
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: castle-windows-${{ matrix.arch }}
+          path: dist/*
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
+
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install GPUI and tray system dependencies
+        run: bash scripts/install-linux-build-deps.sh
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ${{ env.CACHE_PREFIX }}
+          shared-key: x86_64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Build Castle and MCP
+        run: cargo build --locked --release --package app --package castle-mcp
+
+      - name: Check shared library dependencies
+        shell: bash
+        run: |
+          for binary in castle castle-mcp; do
+            missing="$(ldd "target/release/${binary}" | grep 'not found' || true)"
+            if [[ -n "$missing" ]]; then
+              echo "Missing shared libraries for ${binary}:" >&2
+              echo "$missing" >&2
+              exit 1
+            fi
+          done
+
+      - name: Package Linux archive
+        shell: bash
+        run: |
+          package='castle'
+          mkdir -p "dist/${package}"
+          install -m 0755 target/release/castle "dist/${package}/castle"
+          install -m 0755 target/release/castle-mcp "dist/${package}/castle-mcp"
+          install -m 0644 LICENSE "dist/${package}/LICENSE"
+          install -m 0644 packaging/linux/README.txt "dist/${package}/README.txt"
+
+          tar -czf 'dist/castle-linux-x64.tar.gz' -C dist "${package}"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: castle-linux-x64
+          path: dist/*.tar.gz
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error

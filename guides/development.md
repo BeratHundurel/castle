@@ -37,6 +37,22 @@ Agent tool approval is set to `approve` only for this isolated project server.
 The developer and installed server configurations are untouched.
 The setting is documented in the [Codex configuration reference](https://developers.openai.com/codex/config-reference).
 
+## Build profiles
+
+| Profile | Use | Trade-off |
+| --- | --- | --- |
+| `dev` (default) | `make start`, tests | Line tables only: backtraces show Castle's files and lines, but debuggers cannot show variables. |
+| `debugging` | `cargo run --profile debugging` | Full debug info for workspace crates. Builds its own dependencies and links more slowly. |
+| `release` | Shipped binaries | Optimized for runtime speed with full LTO and one codegen unit, so it builds slowly. Ignores `DATABASE_URL` and `.env`, so running it opens the installed app's data. |
+
+`.cargo/config.toml` links Windows builds with LLD, which ships with the Rust
+toolchain. Keep `calendar`, `workflow` and `storage` free of GPUI: their UI
+lives in `calendar_ui` and `workflow_ui`, so editing it does not rebuild
+storage, and the MCP server compiles without the UI framework. The
+architecture test enforces this.
+
+To find slow crates, run `cargo build --timings`.
+
 ## Verification during iteration
 
 | Change | Check |
