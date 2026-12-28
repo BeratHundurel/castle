@@ -32,7 +32,7 @@ edition = "2024"
 [workspace.dependencies]
 gpui-kit = "1.1.0"
 pulldown-cmark = "0.12.2"
-printpdf = "0.12.8"
+printpdf = { version = "0.12.8", default-features = false, features = ["text_layout", "images", "png", "jpeg", "gif", "webp", "bmp"] }
 url = "2.5.8"
 sea-orm = { version = "2.0.2", features = [ "sqlx-sqlite", "runtime-tokio", "macros" ] }
 tokio = { version = "1.53.1", features = ["fs", "macros", "rt-multi-thread"] }

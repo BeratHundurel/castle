@@ -1,8 +1,16 @@
 use super::*;
 use ::workspace::DocumentExportAction as ExportAction;
-use document_export::{ExportDocument, NoteDocument, NoteFormat};
+use document_editor::EmbeddedBoardViews;
+use document_export::{
+    EmbeddedBoard, ExportDocument, ExportResources, ExportSource, NoteDocument, NoteFormat,
+};
 use gpui_kit::component::notification::Notification;
 use runtime::AppRuntime;
+use std::{
+    cell::OnceCell,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Clone)]
 pub(crate) enum ExportTarget {
@@ -40,6 +48,71 @@ impl ExportTarget {
                 .map(ExportDocument::Board),
         }
     }
+
+    /// The directory of a note backed by a file, which its relative images start from.
+    fn document_dir(&self, cx: &App) -> Option<PathBuf> {
+        match self {
+            Self::Note { view, .. } => view
+                .read(cx)
+                .file_path()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+            Self::Board { .. } => None,
+        }
+    }
+
+    /// `None` while a board embedded in the note is still loading.
+    fn source(&self, data_dir: Arc<PathBuf>, cx: &App) -> Option<WorkspaceExportSource> {
+        Some(WorkspaceExportSource {
+            data_dir,
+            document_dir: self.document_dir(cx),
+            links: match self {
+                Self::Note { view, .. } => view.read(cx).wikilink_resolver(),
+                Self::Board { view, .. } => view.read(cx).wikilink_resolver(),
+            },
+            board_views: match self {
+                Self::Note { view, .. } => view.read(cx).embedded_board_views(cx)?,
+                Self::Board { .. } => EmbeddedBoardViews::default(),
+            },
+            diagrams: OnceCell::new(),
+        })
+    }
+}
+
+/// Resolves what a document refers to as Castle shows it in read mode.
+struct WorkspaceExportSource {
+    data_dir: Arc<PathBuf>,
+    document_dir: Option<PathBuf>,
+    links: ::workspace::WikiLinkResolver,
+    board_views: EmbeddedBoardViews,
+    diagrams: OnceCell<document_editor::PrintDiagrams>,
+}
+
+impl ExportSource for WorkspaceExportSource {
+    fn image_path(&self, source: &str) -> Option<PathBuf> {
+        document_editor::resolve_local_image_path(
+            source,
+            &self.data_dir,
+            self.document_dir.as_deref(),
+        )
+    }
+
+    fn diagram_svg(&self, source: &str) -> Option<String> {
+        self.diagrams
+            .get_or_init(document_editor::PrintDiagrams::default)
+            .svg(source)
+            .ok()
+    }
+
+    fn reference_label(&self, reference: &str) -> Option<String> {
+        Some(self.links.label(reference))
+    }
+
+    fn embedded_board(&self, reference: &str) -> Option<EmbeddedBoard> {
+        self.board_views
+            .get(reference)
+            .map(::board::export_embedded_view)
+    }
 }
 
 impl AppShell {
@@ -50,7 +123,9 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(document) = target.document(cx) else {
+        let data_dir = cx.global::<AppRuntime>().data_dir_handle();
+        let Some((document, source)) = target.document(cx).zip(target.source(data_dir.clone(), cx))
+        else {
             window.push_notification(
                 Notification::warning("Wait for the note or board view to finish loading."),
                 cx,
@@ -69,7 +144,6 @@ impl AppShell {
                 };
                 let suggested_name =
                     document_export::suggested_filename(document.title(), extension);
-                let data_dir = cx.global::<AppRuntime>().data_dir_handle();
                 let managed_note_attachment_dir = match &target {
                     ExportTarget::Note { note_id, .. } => Some(
                         data_dir
@@ -94,6 +168,7 @@ impl AppShell {
                                 &destination,
                                 action,
                                 &document,
+                                &source,
                                 managed_note_attachment_dir.as_deref(),
                             )
                         })
@@ -118,7 +193,8 @@ impl AppShell {
                     let result = window
                         .background_executor()
                         .spawn(async move {
-                            let html = document_export::render_html(&document);
+                            let resources = ExportResources::load(&document, &source);
+                            let html = document_export::render_html(&document, &resources);
                             let path = document_export::write_print_page(&html)?;
                             document_export::file_url(&path)
                         })
@@ -145,17 +221,22 @@ impl AppShell {
 }
 
 fn write_document_export(
-    path: &std::path::Path,
+    path: &Path,
     action: ExportAction,
     document: &ExportDocument,
-    managed_note_attachment_dir: Option<&std::path::Path>,
+    source: &WorkspaceExportSource,
+    managed_note_attachment_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
     match action {
         ExportAction::Html => {
-            let html = document_export::render_html(document);
+            let resources = ExportResources::load(document, source);
+            let html = document_export::render_html(document, &resources);
             document_export::write_html(path, &html)
         }
-        ExportAction::Pdf => document_export::write_pdf(path, document),
+        ExportAction::Pdf => {
+            let resources = ExportResources::load(document, source);
+            document_export::write_pdf(path, document, &resources)
+        }
         ExportAction::Markdown => match document {
             ExportDocument::Note(note) => match managed_note_attachment_dir {
                 Some(attachment_dir) => {

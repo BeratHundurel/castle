@@ -1,8 +1,26 @@
 use super::*;
-use document_export::{BoardCard, BoardChecklistItem, BoardColumn, BoardDocument, BoardProperty};
-use storage::board::properties::{PropertyKey, PropertyValue};
+use document_export::{
+    BoardCard, BoardChecklistItem, BoardColumn, BoardDocument, BoardProperty, EmbeddedBoard,
+    EmbeddedCard, EmbeddedList,
+};
+use storage::board::{
+    projection::{BoardViewProjection, ProjectedCard},
+    properties::{PropertyKey, PropertyValue},
+};
 
 impl BoardView {
+    pub fn wikilink_resolver(&self) -> workspace::WikiLinkResolver {
+        let catalog = self.related_notes.reference_catalog.clone();
+        let project_id = self.data.board_id.and_then(|board_id| {
+            let board = storage::workspace::links::WorkspaceItemRef {
+                kind: storage::workspace::links::WorkspaceItemKind::Board,
+                id: i64::from(board_id),
+            };
+            catalog.item(board)?.project_id
+        });
+        workspace::WikiLinkResolver::from_workspace_catalog(project_id, catalog)
+    }
+
     pub fn export_snapshot(&self, title: &str) -> Option<BoardDocument> {
         self.data.board_id?;
         if self.mutation.loaded_generation.is_none() || self.mutation.load_error.is_some() {
@@ -139,8 +157,113 @@ impl BoardView {
     }
 }
 
+/// The board view embedded in a note, with the details its cards show there.
+pub fn export_embedded_view(view: &BoardViewProjection) -> EmbeddedBoard {
+    let view_name = view.view_name.as_deref().unwrap_or("All cards");
+    EmbeddedBoard {
+        title: format!("{} · {view_name}", view.board_title),
+        lists: view
+            .lists
+            .iter()
+            .map(|list| EmbeddedList {
+                title: list.title.clone(),
+                cards: list
+                    .cards
+                    .iter()
+                    .map(|card| EmbeddedCard {
+                        title: card.title.clone(),
+                        details: embedded_card_details(card, &view.visible_properties),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        omitted_cards: view.remaining_card_count,
+    }
+}
+
+fn embedded_card_details(card: &ProjectedCard, visible: &[PropertyKey]) -> Vec<String> {
+    let mut details = Vec::new();
+    if visible.contains(&PropertyKey::DueDate)
+        && let Some(due_on) = &card.due_on
+    {
+        details.push(format!("Due {}", display_date(due_on)));
+    }
+    if visible.contains(&PropertyKey::Labels) && !card.labels.is_empty() {
+        details.push(card.labels.join(", "));
+    }
+    if visible.contains(&PropertyKey::RelatedNotes) {
+        match card.related_note_count {
+            0 => {}
+            1 => details.push("1 note".to_string()),
+            count => details.push(format!("{count} notes")),
+        }
+    }
+    let custom = card.custom_properties.iter();
+    details.extend(custom.map(|(name, value)| format!("{name}: {value}")));
+    details
+}
+
 fn display_date(value: &str) -> String {
     chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .map(|date| date.format("%b %-d, %Y").to_string())
         .unwrap_or_else(|_| value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::export_embedded_view;
+    use storage::board::{
+        projection::{BoardViewProjection, ProjectedCard, ProjectedList},
+        properties::PropertyKey,
+    };
+
+    fn card(title: &str) -> ProjectedCard {
+        ProjectedCard {
+            id: 1,
+            title: title.to_string(),
+            due_on: Some("2027-01-05".to_string()),
+            labels: vec!["Design".to_string(), "Urgent".to_string()],
+            related_note_count: 2,
+            custom_properties: vec![("Owner".to_string(), "Ada".to_string())],
+        }
+    }
+
+    fn view(visible_properties: Vec<PropertyKey>) -> BoardViewProjection {
+        BoardViewProjection {
+            board_id: 1,
+            board_title: "Roadmap".to_string(),
+            view_id: None,
+            view_name: None,
+            compact_cards: false,
+            visible_properties,
+            lists: vec![ProjectedList {
+                id: 1,
+                title: "Doing".to_string(),
+                cards: vec![card("Ship it")],
+            }],
+            matching_card_count: 4,
+            remaining_card_count: 3,
+        }
+    }
+
+    #[test]
+    fn embedded_views_name_only_the_visible_card_details() {
+        let all = export_embedded_view(&view(vec![
+            PropertyKey::DueDate,
+            PropertyKey::Labels,
+            PropertyKey::RelatedNotes,
+        ]));
+        assert_eq!(all.title, "Roadmap · All cards");
+        assert_eq!(all.omitted_cards, 3);
+        assert_eq!(
+            all.lists[0].cards[0].details,
+            ["Due Jan 5, 2027", "Design, Urgent", "2 notes", "Owner: Ada"]
+        );
+
+        let labels = export_embedded_view(&view(vec![PropertyKey::Labels]));
+        assert_eq!(
+            labels.lists[0].cards[0].details,
+            ["Design, Urgent", "Owner: Ada"]
+        );
+    }
 }

@@ -164,7 +164,9 @@ impl MarkdownPlugin for LocalImagePlugin {
     }
 }
 
-fn resolve_local_image_path(
+/// Resolves a Markdown image destination to a local file, or `None` for remote images
+/// and paths that leave their base directory.
+pub fn resolve_local_image_path(
     url: &str,
     data_dir: &Path,
     document_dir: Option<&Path>,

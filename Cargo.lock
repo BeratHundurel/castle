@@ -1060,10 +1060,8 @@ dependencies = [
  "azul-core",
  "azul-css",
  "base64 0.22.1",
- "hyphenation",
  "lru",
  "regex-lite",
- "roxmltree 0.21.1",
  "rust-fontconfig",
  "serde",
  "smallvec",
@@ -1073,8 +1071,6 @@ dependencies = [
  "unicode-bidi",
  "unicode-normalization",
  "unicode-segmentation",
- "xmlparser",
- "xmlwriter",
 ]
 
 [[package]]
@@ -1133,15 +1129,6 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "num-traits",
- "serde",
-]
-
-[[package]]
-name = "bincode"
-version = "1.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
-dependencies = [
  "serde",
 ]
 
@@ -2456,11 +2443,19 @@ name = "document_export"
 version = "0.6.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "fontdb 0.24.0",
+ "harfrust 0.12.0",
+ "image",
  "printpdf",
  "pulldown-cmark 0.12.2",
+ "resvg",
  "serde",
  "serde_json",
  "tempfile",
+ "unicode-bidi",
+ "unicode-linebreak",
+ "unicode-script",
  "url",
 ]
 
@@ -3098,12 +3093,6 @@ checksum = "76ee7a02da4d231650c7cea31349b889be2f45ddb3ef3032d2ec8185f6313fd2"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "fst"
-version = "0.4.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ab85b9b05e3978cc9a9cf8fea7f01b494e1a09ed3037e16ba39edc7a29eb61a"
 
 [[package]]
 name = "futf"
@@ -5067,29 +5056,6 @@ dependencies = [
  "tower-service",
  "tracing",
  "windows-registry",
-]
-
-[[package]]
-name = "hyphenation"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bcf4dd4c44ae85155502a52c48739c8a48185d1449fff1963cffee63c28a50f0"
-dependencies = [
- "bincode",
- "fst",
- "hyphenation_commons",
- "pocket-resources",
- "serde",
-]
-
-[[package]]
-name = "hyphenation_commons"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5febe7a2ade5c7d98eb8b75f946c046b335324b06a14ea0998271504134c05bf"
-dependencies = [
- "fst",
- "serde",
 ]
 
 [[package]]
@@ -7764,12 +7730,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pocket-resources"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c135f38778ad324d9e9ee68690bac2c1a51f340fdf96ca13e2ab3914eb2e51d8"
-
-[[package]]
 name = "points_on_curve"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7901,6 +7861,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "getrandom 0.4.3",
+ "image",
  "lopdf",
  "rust-fontconfig",
  "serde",
@@ -7911,7 +7872,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "weezl 0.2.1",
- "xmlparser",
 ]
 
 [[package]]

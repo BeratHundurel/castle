@@ -6,8 +6,16 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22.1"
+fontdb = "0.24"
+harfrust = "0.12"
+image.workspace = true
 pulldown-cmark.workspace = true
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 printpdf.workspace = true
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1.5"
+unicode-script = "0.5"
 url.workspace = true
 serde.workspace = true
 serde_json.workspace = true

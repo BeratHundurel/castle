@@ -18,6 +18,9 @@ use parser::{is_closed_mermaid_fence, parse_mermaid_info};
 
 mod parser;
 mod renderer;
+
+pub use renderer::PrintDiagrams;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,

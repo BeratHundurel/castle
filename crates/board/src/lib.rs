@@ -36,6 +36,7 @@ pub use action::{
     DeleteSelectedBoardItemAction, OpenSelectedBoardItemAction, SelectBoardDownAction,
     SelectBoardLeftAction, SelectBoardRightAction, SelectBoardUpAction,
 };
+pub use export::export_embedded_view;
 pub use notifications::{NotificationAvailability, NotificationGateway};
 pub use template_picker::{BoardTemplatePicker, BoardTemplatePickerEvent};
 

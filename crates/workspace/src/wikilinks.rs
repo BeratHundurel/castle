@@ -228,10 +228,113 @@ struct WikiLinkPreviewBlock {
 #[derive(Clone)]
 pub struct WikiLinkPreviewPlugin {
     open_target: WorkspaceNavigationHandler,
+    resolver: WikiLinkResolver,
+}
+
+/// Finds the items that wikilinks name, as seen from one project.
+#[derive(Clone, Default)]
+pub struct WikiLinkResolver {
     project_id: Option<i64>,
     catalog: Arc<Vec<storage::note::links::NoteLinkCatalogEntry>>,
     indexed_links: Arc<storage::note::links::NoteLinkSet>,
     workspace_catalog: Arc<storage::workspace::links::WorkspaceReferenceCatalog>,
+}
+
+impl WikiLinkResolver {
+    pub fn new(
+        project_id: Option<i64>,
+        catalog: Arc<Vec<storage::note::links::NoteLinkCatalogEntry>>,
+        indexed_links: Arc<storage::note::links::NoteLinkSet>,
+        workspace_catalog: Arc<storage::workspace::links::WorkspaceReferenceCatalog>,
+    ) -> Self {
+        Self {
+            project_id,
+            catalog,
+            indexed_links,
+            workspace_catalog,
+        }
+    }
+
+    pub fn from_workspace_catalog(
+        project_id: Option<i64>,
+        workspace_catalog: Arc<storage::workspace::links::WorkspaceReferenceCatalog>,
+    ) -> Self {
+        let catalog = workspace_catalog
+            .items
+            .iter()
+            .filter(|entry| entry.item.kind == storage::workspace::links::WorkspaceItemKind::Note)
+            .map(|entry| storage::note::links::NoteLinkCatalogEntry {
+                note_id: entry.item.id,
+                title: entry.title.clone(),
+                project_id: entry.project_id,
+                project_name: entry.project_name.clone(),
+            })
+            .collect();
+        Self {
+            project_id,
+            catalog: Arc::new(catalog),
+            indexed_links: Arc::default(),
+            workspace_catalog,
+        }
+    }
+
+    /// Readable text for the part of a wikilink between its brackets.
+    pub fn label(&self, reference: &str) -> String {
+        // Table cells escape the separator.
+        let reference = reference.replace("\\|", "|");
+        let Some(link) = storage::note::links::parse_wikilinks(&format!("[[{reference}]]"))
+            .into_iter()
+            .next()
+        else {
+            return reference;
+        };
+        if let Some(display_text) = link.display_text {
+            return display_text;
+        }
+        if let Some(title) = self.resolve(&link.raw_target).title {
+            return title.to_string();
+        }
+        match storage::workspace::links::parse_reference_target(&link.raw_target) {
+            Some(mut path) => {
+                let item = path.segments.pop().unwrap_or_default();
+                match path.view {
+                    Some(view) => format!("{item} · {view}"),
+                    None => item,
+                }
+            }
+            None => link.raw_target,
+        }
+    }
+
+    fn resolve(&self, raw_target: &str) -> ResolvedWikiLink<'_> {
+        if let Ok(entry) =
+            storage::workspace::links::resolve_reference_entry(raw_target, &self.workspace_catalog)
+        {
+            return ResolvedWikiLink {
+                title: Some(&entry.title),
+                target: workspace_navigation_target(entry).map(PreviewLinkTarget::Workspace),
+            };
+        }
+        let note_id = resolve_preview_note(
+            raw_target,
+            self.project_id,
+            &self.catalog,
+            &self.indexed_links,
+        );
+        ResolvedWikiLink {
+            title: note_id
+                .and_then(|note_id| self.catalog.iter().find(|note| note.note_id == note_id))
+                .map(|note| note.title.as_str()),
+            target: note_id
+                .and_then(|note_id| u32::try_from(note_id).ok())
+                .map(PreviewLinkTarget::Note),
+        }
+    }
+}
+
+struct ResolvedWikiLink<'a> {
+    title: Option<&'a str>,
+    target: Option<PreviewLinkTarget>,
 }
 
 impl WikiLinkPreviewPlugin {
@@ -244,10 +347,7 @@ impl WikiLinkPreviewPlugin {
     ) -> Self {
         Self {
             open_target,
-            project_id,
-            catalog,
-            indexed_links,
-            workspace_catalog,
+            resolver: WikiLinkResolver::new(project_id, catalog, indexed_links, workspace_catalog),
         }
     }
 
@@ -271,23 +371,9 @@ impl WikiLinkPreviewPlugin {
         project_id: Option<i64>,
         workspace_catalog: Arc<storage::workspace::links::WorkspaceReferenceCatalog>,
     ) -> Self {
-        let catalog = workspace_catalog
-            .items
-            .iter()
-            .filter(|entry| entry.item.kind == storage::workspace::links::WorkspaceItemKind::Note)
-            .map(|entry| storage::note::links::NoteLinkCatalogEntry {
-                note_id: entry.item.id,
-                title: entry.title.clone(),
-                project_id: entry.project_id,
-                project_name: entry.project_name.clone(),
-            })
-            .collect();
         Self {
             open_target,
-            project_id,
-            catalog: Arc::new(catalog),
-            indexed_links: Arc::new(storage::note::links::NoteLinkSet::default()),
-            workspace_catalog,
+            resolver: WikiLinkResolver::from_workspace_catalog(project_id, workspace_catalog),
         }
     }
 }
@@ -319,14 +405,7 @@ impl MarkdownPlugin for WikiLinkPreviewPlugin {
                     .unwrap_or_default(),
         };
 
-        append_preview_node(
-            node,
-            &mut block,
-            self.project_id,
-            &self.catalog,
-            &self.indexed_links,
-            &self.workspace_catalog,
-        );
+        append_preview_node(node, &mut block, &self.resolver);
         (!block.links.is_empty()).then(|| {
             MarkdownNode::new(self.name(), block.clone())
                 .text(block.text)
@@ -422,23 +501,9 @@ impl MarkdownPlugin for WikiLinkPreviewPlugin {
     }
 }
 
-fn append_preview_node(
-    node: &Node,
-    block: &mut WikiLinkPreviewBlock,
-    project_id: Option<i64>,
-    catalog: &[storage::note::links::NoteLinkCatalogEntry],
-    indexed_links: &storage::note::links::NoteLinkSet,
-    workspace_catalog: &storage::workspace::links::WorkspaceReferenceCatalog,
-) {
+fn append_preview_node(node: &Node, block: &mut WikiLinkPreviewBlock, resolver: &WikiLinkResolver) {
     match node {
-        Node::Text(text) => append_preview_text(
-            &text.value,
-            block,
-            project_id,
-            catalog,
-            indexed_links,
-            workspace_catalog,
-        ),
+        Node::Text(text) => append_preview_text(&text.value, block, resolver),
         Node::InlineCode(code) => block.text.push_str(&code.value),
         Node::InlineMath(math) => block.text.push_str(&math.value),
         Node::Break(_) => block.text.push('\n'),
@@ -446,14 +511,7 @@ fn append_preview_node(
         Node::Link(link) => {
             let start = block.text.len();
             for child in &link.children {
-                append_preview_node(
-                    child,
-                    block,
-                    project_id,
-                    catalog,
-                    indexed_links,
-                    workspace_catalog,
-                );
+                append_preview_node(child, block, resolver);
             }
             let end = block.text.len();
             if start < end {
@@ -466,14 +524,7 @@ fn append_preview_node(
         _ => {
             if let Some(children) = node.children() {
                 for child in children {
-                    append_preview_node(
-                        child,
-                        block,
-                        project_id,
-                        catalog,
-                        indexed_links,
-                        workspace_catalog,
-                    );
+                    append_preview_node(child, block, resolver);
                 }
             } else {
                 block.text.push_str(&node.to_string());
@@ -482,51 +533,22 @@ fn append_preview_node(
     }
 }
 
-fn append_preview_text(
-    text: &str,
-    block: &mut WikiLinkPreviewBlock,
-    project_id: Option<i64>,
-    catalog: &[storage::note::links::NoteLinkCatalogEntry],
-    indexed_links: &storage::note::links::NoteLinkSet,
-    workspace_catalog: &storage::workspace::links::WorkspaceReferenceCatalog,
-) {
+fn append_preview_text(text: &str, block: &mut WikiLinkPreviewBlock, resolver: &WikiLinkResolver) {
     let mut consumed = 0;
     for link in storage::note::links::parse_wikilinks(text) {
         block.text.push_str(&text[consumed..link.start_byte]);
         let start = block.text.len();
-        let workspace_entry =
-            storage::workspace::links::resolve_reference_entry(&link.raw_target, workspace_catalog)
-                .ok();
-        let note_id = workspace_entry
-            .is_none()
-            .then(|| resolve_preview_note(&link.raw_target, project_id, catalog, indexed_links))
-            .flatten();
+        let resolved = resolver.resolve(&link.raw_target);
         let display_text = link
             .display_text
             .as_deref()
-            .or_else(|| workspace_entry.map(|entry| entry.title.as_str()))
-            .or_else(|| {
-                note_id.and_then(|note_id| {
-                    catalog
-                        .iter()
-                        .find(|note| note.note_id == note_id)
-                        .map(|note| note.title.as_str())
-                })
-            })
+            .or(resolved.title)
             .unwrap_or(&link.raw_target);
         block.text.push_str(display_text);
         let end = block.text.len();
-        let target = workspace_entry
-            .and_then(workspace_navigation_target)
-            .map(PreviewLinkTarget::Workspace)
-            .or_else(|| {
-                note_id
-                    .and_then(|note_id| u32::try_from(note_id).ok())
-                    .map(PreviewLinkTarget::Note)
-            });
         block.links.push(PreviewLink {
             range: start..end,
-            target,
+            target: resolved.target,
         });
         consumed = link.end_byte;
     }
@@ -1747,10 +1769,7 @@ mod tests {
         append_preview_text(
             "See [[Roadmap|the plan]].",
             &mut block,
-            Some(2),
-            &catalog,
-            &storage::note::links::NoteLinkSet::default(),
-            &storage::workspace::links::WorkspaceReferenceCatalog::default(),
+            &WikiLinkResolver::new(Some(2), Arc::new(catalog), Arc::default(), Arc::default()),
         );
 
         assert_eq!(block.text, "See the plan.");
@@ -1759,6 +1778,32 @@ mod tests {
             block.links[0].target,
             Some(PreviewLinkTarget::Note(7))
         ));
+    }
+
+    #[test]
+    fn labels_name_references_without_their_syntax() {
+        let resolver = WikiLinkResolver::new(
+            None,
+            Arc::new(vec![storage::note::links::NoteLinkCatalogEntry {
+                note_id: 7,
+                title: "Roadmap".into(),
+                project_id: None,
+                project_name: None,
+            }]),
+            Arc::default(),
+            Arc::default(),
+        );
+
+        for (reference, label) in [
+            ("roadmap", "Roadmap"),
+            ("roadmap|the plan", "the plan"),
+            (r"roadmap\|the plan", "the plan"),
+            ("Missing note", "Missing note"),
+            ("card:Board/Missing card", "Missing card"),
+            ("board:Sprint#In review", "Sprint · In review"),
+        ] {
+            assert_eq!(resolver.label(reference), label);
+        }
     }
 
     #[test]
@@ -1810,10 +1855,12 @@ mod tests {
         append_preview_text(
             "See [[board:Castle Board]] and [[note:Features]].",
             &mut block,
-            None,
-            &[note],
-            &storage::note::links::NoteLinkSet::default(),
-            &workspace_catalog,
+            &WikiLinkResolver::new(
+                None,
+                Arc::new(vec![note]),
+                Arc::default(),
+                Arc::new(workspace_catalog),
+            ),
         );
 
         assert_eq!(block.text, "See Castle Board and Features.");

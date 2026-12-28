@@ -1,9 +1,7 @@
 use anyhow::{Context as _, Result, anyhow};
-use printpdf::{Base64OrRaw, GeneratePdfOptions, PdfDocument, PdfSaveOptions};
-use pulldown_cmark::{Event, Options, Parser, Tag, html};
+use pulldown_cmark::{Event, Parser, Tag};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::Write,
     ops::Range,
@@ -11,6 +9,18 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+mod content;
+mod html;
+mod pdf;
+mod references;
+#[cfg(test)]
+mod render_tests;
+mod resources;
+mod svg;
+
+pub use html::render_html;
+pub use resources::{ExportResources, ExportSource};
 
 static NEXT_PRINT_FILE: AtomicU64 = AtomicU64::new(0);
 const PRINT_FILE_PREFIX: &str = "castle-print-";
@@ -51,6 +61,15 @@ pub struct BoardDocument {
     pub columns: Vec<BoardColumn>,
 }
 
+impl BoardDocument {
+    /// Spreads the columns evenly over rows of up to four. At least one.
+    pub(crate) fn columns_per_row(&self) -> usize {
+        const MAX_COLUMNS_PER_ROW: usize = 4;
+        let count = self.columns.len().max(1);
+        count.div_ceil(count.div_ceil(MAX_COLUMNS_PER_ROW))
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct BoardColumn {
     pub title: String,
@@ -78,40 +97,25 @@ pub struct BoardChecklistItem {
     pub checked: bool,
 }
 
-pub fn render_html(document: &ExportDocument) -> String {
-    let (class, subtitle, body) = match document {
-        ExportDocument::Note(note) => (
-            "note-document",
-            String::new(),
-            match note.format {
-                NoteFormat::Markdown => markdown_html(&note.body),
-                NoteFormat::PlainText => {
-                    format!(
-                        "<pre class=\"plain-text\">{}</pre>",
-                        escape_html(&note.body)
-                    )
-                }
-            },
-        ),
-        ExportDocument::Board(board) => (
-            "board-document",
-            format!(
-                "<p class=\"subtitle\">{}</p>",
-                escape_html(&board.view_name)
-            ),
-            board_html(board),
-        ),
-    };
+/// A saved board view shown inside a note.
+#[derive(Clone, Debug)]
+pub struct EmbeddedBoard {
+    pub title: String,
+    pub lists: Vec<EmbeddedList>,
+    /// Matching cards that `lists` leaves out.
+    pub omitted_cards: usize,
+}
 
-    format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>{}</style></head><body class=\"{}\"><header class=\"document-header\"><h1>{}</h1>{}</header><main>{}</main></body></html>",
-        escape_html(document.title()),
-        STYLES,
-        class,
-        escape_html(document.title()),
-        subtitle,
-        body,
-    )
+#[derive(Clone, Debug)]
+pub struct EmbeddedList {
+    pub title: String,
+    pub cards: Vec<EmbeddedCard>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EmbeddedCard {
+    pub title: String,
+    pub details: Vec<String>,
 }
 
 pub fn render_markdown(note: &NoteDocument) -> Result<&str> {
@@ -393,35 +397,12 @@ pub fn write_html(path: &Path, html: &str) -> Result<()> {
     fs::write(path, html).with_context(|| format!("could not write {}", path.display()))
 }
 
-pub fn write_pdf(path: &Path, document: &ExportDocument) -> Result<()> {
-    let mut fonts = BTreeMap::new();
-    fonts.insert(
-        "IBM Plex Sans".to_string(),
-        Base64OrRaw::Raw(
-            include_bytes!("../../app/assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf").to_vec(),
-        ),
-    );
-    let is_board = matches!(document, ExportDocument::Board(_));
-    let options = GeneratePdfOptions {
-        page_width: Some(if is_board { 297.0 } else { 210.0 }),
-        page_height: Some(if is_board { 210.0 } else { 297.0 }),
-        margin_top: Some(16.0),
-        margin_right: Some(14.0),
-        margin_bottom: Some(16.0),
-        margin_left: Some(14.0),
-        show_page_numbers: Some(true),
-        ..GeneratePdfOptions::default()
-    };
-    let mut warnings = Vec::new();
-    let pdf = PdfDocument::from_html(
-        &render_html(document),
-        &BTreeMap::new(),
-        &fonts,
-        &options,
-        &mut warnings,
-    )
-    .map_err(|error| anyhow!("could not render PDF: {error}"))?;
-    let bytes = pdf.save(&PdfSaveOptions::default(), &mut warnings);
+pub fn write_pdf(
+    path: &Path,
+    document: &ExportDocument,
+    resources: &ExportResources,
+) -> Result<()> {
+    let bytes = pdf::render_pdf(document, resources)?;
     fs::write(path, bytes).with_context(|| format!("could not write {}", path.display()))
 }
 
@@ -543,135 +524,6 @@ fn inject_print_script(html: &str) -> String {
         format!("{html}{PRINT_SCRIPT}")
     }
 }
-
-fn markdown_html(markdown: &str) -> String {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_SMART_PUNCTUATION;
-    let safe_events = Parser::new_ext(markdown, options).map(|event| match event {
-        Event::Html(value) | Event::InlineHtml(value) => Event::Text(value),
-        event => event,
-    });
-    let mut body = String::new();
-    html::push_html(&mut body, safe_events);
-    body
-}
-
-fn board_html(board: &BoardDocument) -> String {
-    let mut output = String::from("<div class=\"board-columns\">");
-    for column in &board.columns {
-        output.push_str("<section class=\"board-column\"><header class=\"column-header\"><h2>");
-        output.push_str(&escape_html(&column.title));
-        output.push_str("</h2><span class=\"card-count\">");
-        output.push_str(&column.cards.len().to_string());
-        output.push_str("</span></header>");
-        for card in &column.cards {
-            output.push_str("<article class=\"board-card\"><h3>");
-            output.push_str(&escape_html(&card.title));
-            output.push_str("</h3>");
-            if !card.properties.is_empty() {
-                output.push_str("<dl class=\"card-properties\">");
-                for property in &card.properties {
-                    output.push_str("<div><dt>");
-                    output.push_str(&escape_html(&property.name));
-                    output.push_str("</dt><dd>");
-                    output.push_str(&escape_html(&property.value));
-                    output.push_str("</dd></div>");
-                }
-                output.push_str("</dl>");
-            }
-            if !card.description.trim().is_empty() {
-                output.push_str("<div class=\"card-description\">");
-                output.push_str(&markdown_html(&card.description));
-                output.push_str("</div>");
-            }
-            if !card.checklist.is_empty() {
-                output.push_str("<ul class=\"checklist\">");
-                for item in &card.checklist {
-                    output.push_str("<li>");
-                    output.push_str(if item.checked {
-                        "<span aria-label=\"checked\">☑</span> "
-                    } else {
-                        "<span aria-label=\"not checked\">☐</span> "
-                    });
-                    output.push_str(&escape_html(&item.title));
-                    output.push_str("</li>");
-                }
-                output.push_str("</ul>");
-            }
-            output.push_str("</article>");
-        }
-        output.push_str("</section>");
-    }
-    output.push_str("</div>");
-    output
-}
-
-fn escape_html(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        escaped.push_str(match character {
-            '&' => "&amp;",
-            '<' => "&lt;",
-            '>' => "&gt;",
-            '"' => "&quot;",
-            '\'' => "&#39;",
-            _ => {
-                escaped.push(character);
-                continue;
-            }
-        });
-    }
-    escaped
-}
-
-const STYLES: &str = r#"
-:root { color-scheme: light; font-family: "IBM Plex Sans", Inter, "Segoe UI", sans-serif; color: #20242c; background: #fff; }
-* { box-sizing: border-box; }
-body { max-width: 1120px; margin: 0 auto; padding: 40px 52px; font-size: 14px; line-height: 1.6; }
-.document-header { border-bottom: 1px solid #d9dee7; margin-bottom: 28px; padding-bottom: 16px; }
-h1, h2, h3 { color: #171b22; line-height: 1.25; }
-h1 { margin: 0; font-size: 30px; }
-h2 { font-size: 17px; }
-h3 { margin: 0 0 10px; font-size: 15px; }
-.subtitle { color: #697386; margin: 8px 0 0; }
-p { margin: 0 0 14px; }
-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-code { font-family: "Cascadia Code", Consolas, monospace; font-size: .92em; }
-pre, blockquote { background: #f4f6f9; border-radius: 6px; padding: 12px 14px; }
-blockquote { border-left: 3px solid #9aa6b8; margin: 16px 0; }
-table { border-collapse: collapse; width: 100%; margin: 16px 0; }
-th, td { border: 1px solid #d9dee7; padding: 6px 9px; text-align: left; }
-img { max-width: 100%; height: auto; }
-.board-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; align-items: start; }
-.board-column { min-width: 0; border: 1px solid #d9dee7; border-radius: 8px; padding: 12px; background: #f7f8fa; }
-.column-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
-.column-header h2 { margin: 0; }
-.card-count { color: #697386; font-size: 12px; }
-.board-card { break-inside: avoid; border: 1px solid #d9dee7; border-radius: 7px; background: white; padding: 12px; margin: 9px 0; }
-.card-properties { margin: 0 0 8px; font-size: 12px; }
-.card-properties > div { display: flex; gap: 8px; }
-.card-properties dt { color: #697386; min-width: 82px; }
-.card-properties dd { margin: 0; overflow-wrap: anywhere; }
-.card-description { font-size: 13px; }
-.card-description > :last-child { margin-bottom: 0; }
-.checklist { list-style: none; padding: 0; margin: 9px 0 0; font-size: 12px; }
-.checklist li { margin: 3px 0; }
-@media print {
-  body { max-width: none; padding: 0; font-size: 10.5pt; }
-  .document-header { margin-bottom: 18px; }
-  .note-document { page: note; }
-  .board-document { page: board; }
-  .board-columns { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
-  .board-column { padding: 8px; background: white; }
-  .board-card { padding: 8px; margin: 6px 0; }
-  a { color: inherit; text-decoration: none; }
-}
-@page note { size: A4; margin: 16mm; }
-@page board { size: A4 landscape; margin: 10mm; }
-"#;
 
 #[cfg(test)]
 mod tests {

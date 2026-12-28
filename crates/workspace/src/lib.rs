@@ -20,6 +20,6 @@ pub use sidebar::{
     NewProjectAction, SidebarEvent, SidebarView,
 };
 pub use wikilinks::{
-    WikiLinkCompletionProvider, WikiLinkPreviewPlugin, WorkspaceReferenceCompletionProvider,
-    workspace_navigation_target,
+    WikiLinkCompletionProvider, WikiLinkPreviewPlugin, WikiLinkResolver,
+    WorkspaceReferenceCompletionProvider, workspace_navigation_target,
 };

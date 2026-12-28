@@ -90,6 +90,25 @@ pub(super) enum EmbedState {
     Error(SharedString),
 }
 
+/// The board views a note embeds, looked up by the text between their brackets.
+#[derive(Clone, Default)]
+pub struct EmbeddedBoardViews(
+    HashMap<String, Arc<storage::board::projection::BoardViewProjection>>,
+);
+
+impl EmbeddedBoardViews {
+    pub fn get(&self, reference: &str) -> Option<&storage::board::projection::BoardViewProjection> {
+        let embeds =
+            storage::board::projection::parse_board_view_embeds(&format!("![[{reference}]]"));
+        let [embed] = embeds.as_slice() else {
+            return None;
+        };
+        self.0
+            .get(&embed.raw_target.to_lowercase())
+            .map(Arc::as_ref)
+    }
+}
+
 struct EmbedRefreshPlan {
     states: HashMap<EmbedKey, EmbedState>,
     keys_to_load: HashSet<EmbedKey>,
@@ -472,6 +491,22 @@ fn render_status(
 }
 
 impl DocumentEditorView {
+    /// The views that read mode shows, without unavailable ones, or `None` while any is loading.
+    pub fn embedded_board_views(&self, cx: &gpui_kit::App) -> Option<EmbeddedBoardViews> {
+        let content = self.editor.read(cx).value().to_string();
+        let mut views = HashMap::new();
+        for key in keys_for_content(&content, &self.embeds.states) {
+            match self.embeds.states.get(&key) {
+                None | Some(EmbedState::Loading) => return None,
+                Some(EmbedState::Available(view)) => {
+                    views.insert(key.raw_target.to_lowercase(), view.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        Some(EmbeddedBoardViews(views))
+    }
+
     pub(crate) fn refresh_board_embeds(&mut self, cx: &mut Context<Self>) {
         self.invalidate_scheduled_board_embed_refresh();
         let content = self.editor.read(cx).value().to_string();

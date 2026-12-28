@@ -47,8 +47,11 @@ use settings::AppSettings;
 pub use state::*;
 use vim::VimState;
 
+pub use attachments::resolve_local_image_path;
+pub use board_embeds::EmbeddedBoardViews;
 pub use document_state::{DEFAULT_NOTE, DocumentStats, SaveState};
 pub use file_paths::unique_note_path;
+pub use mermaid::PrintDiagrams;
 pub use workspace::DocumentKind;
 
 const DOCUMENT_ANALYSIS_DELAY: Duration = Duration::from_millis(180);
@@ -377,6 +380,20 @@ impl DocumentEditorView {
 
     pub fn kind(&self) -> DocumentKind {
         self.kind
+    }
+
+    /// The file this document is saved to, if it has one.
+    pub fn file_path(&self) -> Option<&Path> {
+        self.persistence.current_path.as_deref()
+    }
+
+    pub fn wikilink_resolver(&self) -> workspace::WikiLinkResolver {
+        workspace::WikiLinkResolver::new(
+            self.inspector_links.project_id,
+            self.inspector_links.note_catalog.clone(),
+            self.inspector_links.note_links.clone(),
+            self.inspector_links.workspace_catalog.clone(),
+        )
     }
 
     pub fn insert_text_at_selection(
@@ -2645,5 +2662,98 @@ mod tests {
             !view.read_with(&cx, |editor, _| editor.split_sync.preview_drives_source),
             "preview ownership should end after scrolling settles"
         );
+    }
+
+    #[gpui_kit::test]
+    fn embedded_boards_are_ready_for_export_once_loaded(cx: &mut gpui_kit::TestAppContext) {
+        let runtime = tokio::runtime::Runtime::new().expect("Tokio test runtime should start");
+        let _runtime_guard = runtime.enter();
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("test directory should be created");
+        let (db, note_id) = runtime
+            .block_on(async {
+                let db = Database::connect("sqlite::memory:").await?;
+                Migrator::up(&db, None).await?;
+                let board = entity::board::ActiveModel {
+                    title: Set("Roadmap".to_string()),
+                    last_selected_view_id: Set(0),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await?;
+                let list = entity::card::ActiveModel {
+                    title: Set("Doing".to_string()),
+                    board_id: Set(board.id),
+                    position: Set(0),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await?;
+                entity::entry::ActiveModel {
+                    title: Set("Ship it".to_string()),
+                    description: Set(String::new()),
+                    card_id: Set(list.id),
+                    position: Set(0),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await?;
+                let note = note::ActiveModel {
+                    title: Set("Embeds".to_string()),
+                    project_id: Set(None),
+                    file_path: Set(None),
+                    file_managed_by_app: Set(false),
+                    cached_content: Set("![[board:Roadmap]]\n\n![[board:Gone]]\n".to_string()),
+                    file_missing_since: Set(None),
+                    created_at: Set(1),
+                    updated_at: Set(1),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await?;
+                Ok::<_, anyhow::Error>((db, note.id as u32))
+            })
+            .expect("embed test database should initialize");
+        let mut editor_view = None;
+        cx.update(|cx| {
+            cx.set_global(gpui_kit::component::Theme::default());
+            gpui_kit::init(cx);
+            cx.set_global(AppSettings::load(directory.path()));
+            cx.set_global(AppRuntime::new(Arc::new(db), PathBuf::new()));
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = DocumentEditorView::view(note_id, window, cx);
+            editor_view = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = editor_view.expect("document editor should exist");
+        let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+
+        let mut views = None;
+        for _ in 0..200 {
+            cx.run_until_parked();
+            views = view.read_with(&cx, |editor, cx| {
+                editor.loaded_content(cx)?;
+                editor.embedded_board_views(cx)
+            });
+            if views.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let views = views.expect("embedded boards should finish loading");
+        let roadmap = views
+            .get("board:roadmap|Plan")
+            .expect("the board should be available under any spelling");
+        assert_eq!(roadmap.lists[0].cards[0].title, "Ship it");
+        assert!(views.get("board:Gone").is_none());
+
+        cx.update(|window, cx| {
+            view.update(cx, |editor, cx| {
+                editor.replace_content_for_test("![[board:Roadmap#Later]]", window, cx);
+                assert!(editor.embedded_board_views(cx).is_none());
+            });
+        });
     }
 }
