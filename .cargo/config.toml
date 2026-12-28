@@ -2,3 +2,9 @@
 # already defaults to it.
 [target.'cfg(all(windows, target_env = "msvc"))']
 linker = "rust-lld.exe"
+
+# Tests build into their own directory so they do not wait on a running app or
+# rust-analyzer.
+[alias]
+t = "nextest run --locked --target-dir target/agent-tests"
+lint = "clippy --workspace --all-targets --locked -- -D warnings"

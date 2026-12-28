@@ -29,17 +29,17 @@ behavior before changing production code or an expectation.
 
 ## Verification
 
-Run the affected package lanes, then workspace checks:
+Run the affected package suites, then workspace checks:
 
-| Change | Package lane |
+| Change | Package suite |
 | --- | --- |
-| Index, ranking, matching, freshness | `make check-package PACKAGE=storage` |
-| Search preview/controller/lifecycle | `make check-package PACKAGE=command_palette` |
-| Editor/outline/navigation/save | `make check-package PACKAGE=document_editor` |
+| Index, ranking, matching, freshness | `cargo t -p storage` |
+| Search preview/controller/lifecycle | `cargo t -p command_palette` |
+| Editor/outline/navigation/save | `cargo t -p document_editor` |
 | Bindings / dialog focus / tab ownership | `app` / `shell` respectively |
 
-Finish with `make check` and `make test-full`. Canonical lane details are in
-`AGENTS.md`.
+Finish with `make check` and `cargo t --workspace`. See
+[the development guide](../../guides/development.md#test).
 
 ## Performance probes
 
@@ -47,8 +47,8 @@ Normal tests enforce structural SQL/allocation budgets and resource release.
 Keep machine-dependent latency and process memory measurements in explicit probes.
 
 ```sh
-make test-perf PACKAGE=storage TEST_TARGET=search_sessions TEST=distinct_search_sessions_memory_and_latency_benchmark IGNORED=1
-make test-perf PACKAGE=storage TEST_TARGET=search_memory TEST=file_backed_broad_search_heap_benchmark IGNORED=1
+cargo t -p storage --test search_sessions distinct_search_sessions_memory_and_latency_benchmark --run-ignored only --no-capture
+cargo t -p storage --test search_memory file_backed_broad_search_heap_benchmark --run-ignored only --no-capture
 ```
 
 The session probe checks the expected note/title/source span for two sweeps of

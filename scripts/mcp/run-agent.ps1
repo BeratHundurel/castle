@@ -30,7 +30,7 @@ if ($Database -ne ":memory:") {
 if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) {
     & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'build.ps1') -Profile $Profile | ForEach-Object { [Console]::Error.WriteLine($_) }
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) {
-        throw "Castle MCP build failed. Run make mcp-agent-build for diagnostics."
+        throw "Castle MCP build failed. Run make mcp-development-build for diagnostics."
     }
 }
 
