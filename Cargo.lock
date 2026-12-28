@@ -1429,7 +1429,18 @@ dependencies = [
 name = "calendar"
 version = "0.6.1"
 dependencies = [
+ "chrono",
+ "jiff 1.1.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "calendar_ui"
+version = "0.6.1"
+dependencies = [
  "anyhow",
+ "calendar",
  "chrono",
  "gpui-kit",
  "jiff 1.1.1",
@@ -9518,6 +9529,7 @@ dependencies = [
  "anyhow",
  "board",
  "calendar",
+ "calendar_ui",
  "chrono",
  "command_palette",
  "document_editor",
@@ -9534,6 +9546,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "workflow",
+ "workflow_ui",
  "workspace",
 ]
 
@@ -10328,6 +10341,10 @@ dependencies = [
 [[package]]
 name = "test_support"
 version = "0.6.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "text_diff"
@@ -12563,12 +12580,20 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "workflow"
 version = "0.6.1"
 dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "workflow_ui"
+version = "0.6.1"
+dependencies = [
  "anyhow",
  "chrono",
  "gpui-kit",
  "mermaid_renderer",
  "serde",
  "tokio",
+ "workflow",
 ]
 
 [[package]]

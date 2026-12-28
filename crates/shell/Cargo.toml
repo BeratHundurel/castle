@@ -16,7 +16,9 @@ runtime = { path = "../runtime" }
 settings = { path = "../settings" }
 board = { path = "../board" }
 calendar = { path = "../calendar" }
+calendar_ui = { path = "../calendar_ui" }
 workflow = { path = "../workflow" }
+workflow_ui = { path = "../workflow_ui" }
 command_palette = { path = "../command_palette" }
 document_editor = { path = "../document_editor" }
 document_export = { path = "../document_export" }

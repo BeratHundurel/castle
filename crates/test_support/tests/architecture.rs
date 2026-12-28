@@ -84,7 +84,9 @@ fn workspace_packages_follow_the_allowed_dependency_graph() {
             set(&[
                 "board",
                 "calendar",
+                "calendar_ui",
                 "workflow",
+                "workflow_ui",
                 "command_palette",
                 "document_editor",
                 "document_export",
@@ -99,7 +101,9 @@ fn workspace_packages_follow_the_allowed_dependency_graph() {
             set(&["calendar", "entity", "migration", "workflow"]),
         ),
         ("calendar", set(&[])),
-        ("workflow", set(&["mermaid_renderer"])),
+        ("calendar_ui", set(&["calendar"])),
+        ("workflow", set(&[])),
+        ("workflow_ui", set(&["mermaid_renderer", "workflow"])),
         ("test_support", set(&[])),
         ("text_diff", set(&[])),
         ("workspace", set(&["runtime", "settings", "storage"])),
@@ -163,12 +167,34 @@ fn persistence_and_protocol_dependencies_stay_in_their_own_layers() {
     );
 }
 
+#[test]
+fn headless_packages_do_not_depend_on_gpui() {
+    let metadata = cargo_metadata();
+    let workspace_packages = workspace_packages(metadata);
+
+    for package_name in [
+        "calendar",
+        "castle-mcp",
+        "entity",
+        "migration",
+        "storage",
+        "workflow",
+    ] {
+        assert_excludes_production_dependencies(
+            workspace_packages
+                .get(package_name)
+                .expect("headless package should exist"),
+            &["gpui-kit"],
+        );
+    }
+}
+
 fn cargo_metadata() -> &'static CargoMetadata {
     CARGO_METADATA.get_or_init(|| {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
-            .expect("storage crate should be inside the workspace");
+            .expect("test_support crate should be inside the workspace");
         let output = Command::new(env!("CARGO"))
             .args([
                 "metadata",

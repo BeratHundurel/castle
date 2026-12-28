@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use board::{BoardDestination, BoardView, BoardViewEvent};
-use calendar::{
+use calendar_ui::{
     CalendarEntryRecord, CalendarListRecord, CalendarListRole, CalendarPage,
     CalendarReminderRecord, CalendarRoute, CalendarService, CalendarSnapshot, CalendarTask,
     CalendarWorkspace, CalendarWorkspaceEvent, CreateCalendarRecurrence, EntryLifecycleState,
@@ -19,7 +19,7 @@ use gpui_kit::{
 use runtime::AppRuntime;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use workflow::{
+use workflow_ui::{
     SaveWorkflowRequest, WorkflowListEntry, WorkflowListRecord, WorkflowPage, WorkflowRecord,
     WorkflowRoute, WorkflowRunHistoryEntry, WorkflowRunStatus, WorkflowService, WorkflowSnapshot,
     WorkflowTask, WorkflowWorkspace, WorkflowWorkspaceEvent,
@@ -416,7 +416,7 @@ fn calendar_list(list: storage::board::BoardListRecord) -> CalendarListRecord {
         entries: list
             .entries
             .into_iter()
-            .map(|entry| calendar::CalendarListEntry {
+            .map(|entry| calendar_ui::CalendarListEntry {
                 id: entry.id,
                 title: entry.title,
                 due_on: entry.due_on,
@@ -796,13 +796,13 @@ impl Render for BoardNavigation {
 mod tests {
     use super::{BoardNavigation, Destination, NavigateBack};
     use board::BoardView;
-    use calendar::CalendarRoute;
+    use calendar_ui::CalendarRoute;
     use gpui_kit::base::NavMotion;
     use gpui_kit::{
         AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render, Styled,
         TestAppContext, VisualTestContext, Window, div, px, size,
     };
-    use workflow::WorkflowRoute;
+    use workflow_ui::WorkflowRoute;
 
     struct ShellFrame(Entity<BoardNavigation>);
     impl Render for ShellFrame {

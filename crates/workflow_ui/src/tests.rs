@@ -5,11 +5,11 @@ use super::{
     WorkflowRunHistoryEntry, WorkflowRunStatus, WorkflowService, WorkflowSnapshot, WorkflowTask,
     WorkflowWorkspace, WorkflowWorkspaceEvent, role_action_definition,
 };
-use crate::{ListWorkflowRole, WorkflowAction};
 use gpui_kit::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, ScrollDelta, ScrollEvent,
     Styled, TestAppContext, VisualTestContext, Window, div, point, px, size,
 };
+use workflow::{ListWorkflowRole, WorkflowAction};
 
 struct RetainedWorkflowPages {
     editor: Entity<WorkflowPage>,

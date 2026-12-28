@@ -179,7 +179,7 @@ try
         {
             Invoke-CheckedCommand -Executable "cargo" -Arguments @("fmt", "--all", "--", "--check")
             Invoke-CargoCommand -Arguments @("clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings")
-            Invoke-CargoCommand -Arguments (@("nextest", "run", "--locked", "--package", "storage", "--test", "architecture", "--no-fail-fast") + $testTargetArguments)
+            Invoke-CargoCommand -Arguments (@("nextest", "run", "--locked", "--package", "test_support", "--test", "architecture", "--no-fail-fast") + $testTargetArguments)
         }
         "Mcp"
         {

@@ -1,0 +1,17 @@
+[package]
+name = "workflow_ui"
+version.workspace = true
+publish = false
+edition.workspace = true
+
+[dependencies]
+workflow = { path = "../workflow" }
+gpui-kit.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+serde.workspace = true
+chrono.workspace = true
+mermaid_renderer = { path = "../mermaid_renderer" }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

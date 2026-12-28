@@ -43,10 +43,10 @@ pub use ::workspace::{
 };
 use ::workspace::{SidebarEvent, SidebarView};
 use board::{BoardTemplatePicker, BoardTemplatePickerEvent, BoardView, BoardViewEvent};
-use calendar::{
+use calendar_ui::{
     CalendarPage, CalendarRoute, CalendarService, CalendarWorkspace, CalendarWorkspaceEvent,
 };
-pub use calendar::{
+pub use calendar_ui::{
     CloseCalendarDetailsAction, OpenCalendarDayAction, SaveCalendarDetailsAction,
     SelectNextCalendarDayAction, SelectNextCalendarWeekAction, SelectPreviousCalendarDayAction,
     SelectPreviousCalendarWeekAction,

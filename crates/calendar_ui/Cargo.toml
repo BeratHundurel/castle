@@ -1,0 +1,18 @@
+[package]
+name = "calendar_ui"
+version.workspace = true
+publish = false
+edition.workspace = true
+
+[dependencies]
+calendar = { path = "../calendar" }
+gpui-kit.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+jiff.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
