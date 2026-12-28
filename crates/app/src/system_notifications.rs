@@ -133,7 +133,8 @@ async fn run_reminder_scheduler(
     loop {
         let now = Local::now();
         let today = now.date_naive().format("%Y-%m-%d").to_string();
-        if let Err(_error) = deliver_due_reminders(&store, &today, present.as_ref()).await {
+        if let Err(error) = deliver_due_reminders(&store, &today, present.as_ref()).await {
+            eprintln!("Failed to deliver reminders: {error}");
             wait_for_wake_or_retry(&wake).await;
             continue;
         }
@@ -210,29 +211,55 @@ pub(crate) fn wake() {
 
 #[cfg(target_os = "windows")]
 pub(crate) fn availability() -> NotificationAvailability {
-    use windows::{
-        UI::Notifications::{NotificationSetting, ToastNotificationManager},
-        core::HSTRING,
-    };
+    availability_from_settings(notification_setting(notification_app_id()), || {
+        notification_setting(tauri_winrt_notification::Toast::POWERSHELL_APP_ID)
+    })
+}
 
-    let Ok(notifier) =
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(notification_app_id()))
-    else {
-        return NotificationAvailability::Unavailable;
-    };
-    let Ok(setting) = notifier.Setting() else {
-        return NotificationAvailability::Unavailable;
-    };
+#[cfg(target_os = "windows")]
+type NotificationSettingResult =
+    windows::core::Result<windows::UI::Notifications::NotificationSetting>;
+
+#[cfg(target_os = "windows")]
+fn notification_setting(app_id: &str) -> NotificationSettingResult {
+    windows::UI::Notifications::ToastNotificationManager::CreateToastNotifierWithId(
+        &windows::core::HSTRING::from(app_id),
+    )?
+    .Setting()
+}
+
+/// Windows registers a desktop app as a notification sender when it shows its first toast, and
+/// the registration can be lost again later. While it is missing, reading the app's setting fails
+/// with "not found", which must not block the toast that would create the registration. Only
+/// system-wide blocks reported for `reference_setting` still apply in that state.
+#[cfg(target_os = "windows")]
+fn availability_from_settings(
+    setting: NotificationSettingResult,
+    reference_setting: impl FnOnce() -> NotificationSettingResult,
+) -> NotificationAvailability {
+    use windows::UI::Notifications::NotificationSetting;
+
+    const SENDER_NOT_REGISTERED: windows::core::HRESULT =
+        windows::core::HRESULT(0x8007_0490_u32 as i32);
 
     match setting {
-        NotificationSetting::Enabled => NotificationAvailability::Enabled,
-        NotificationSetting::DisabledForApplication => {
+        Ok(NotificationSetting::Enabled) => NotificationAvailability::Enabled,
+        Ok(NotificationSetting::DisabledForApplication) => {
             NotificationAvailability::DisabledForApplication
         }
-        NotificationSetting::DisabledForUser => NotificationAvailability::DisabledForUser,
-        NotificationSetting::DisabledByGroupPolicy => NotificationAvailability::DisabledByPolicy,
-        NotificationSetting::DisabledByManifest => NotificationAvailability::Unsupported,
-        _ => NotificationAvailability::Unavailable,
+        Ok(NotificationSetting::DisabledForUser) => NotificationAvailability::DisabledForUser,
+        Ok(NotificationSetting::DisabledByGroupPolicy) => {
+            NotificationAvailability::DisabledByPolicy
+        }
+        Ok(NotificationSetting::DisabledByManifest) => NotificationAvailability::Unsupported,
+        Err(error) if error.code() == SENDER_NOT_REGISTERED => match reference_setting() {
+            Ok(NotificationSetting::DisabledForUser) => NotificationAvailability::DisabledForUser,
+            Ok(NotificationSetting::DisabledByGroupPolicy) => {
+                NotificationAvailability::DisabledByPolicy
+            }
+            _ => NotificationAvailability::Enabled,
+        },
+        Ok(_) | Err(_) => NotificationAvailability::Unavailable,
     }
 }
 
@@ -374,7 +401,10 @@ fn show_toast(title: &str, text1: &str, text2: &str, is_reminder: bool) -> anyho
 
     toast
         .show()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+    // The first toast registers Castle, which can reveal that the user had it turned off.
+    ensure_notifications_available()
 }
 
 #[cfg(target_os = "linux")]
@@ -638,6 +668,7 @@ mod scheduler_tests {
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
+    use windows::UI::Notifications::NotificationSetting;
 
     #[test]
     fn portable_builds_use_a_registered_notification_identity() {
@@ -646,5 +677,63 @@ mod tests {
             tauri_winrt_notification::Toast::POWERSHELL_APP_ID
         );
         assert_eq!(notification_app_id_for_registration(true), "Castle.App");
+    }
+
+    fn setting_error(code: u32) -> NotificationSettingResult {
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+            code as i32,
+        )))
+    }
+
+    #[test]
+    fn sender_without_a_first_toast_can_notify() {
+        for reference in [
+            Ok(NotificationSetting::Enabled),
+            Ok(NotificationSetting::DisabledForApplication),
+            setting_error(0x8007_0490),
+        ] {
+            assert_eq!(
+                availability_from_settings(setting_error(0x8007_0490), || reference),
+                NotificationAvailability::Enabled
+            );
+        }
+    }
+
+    #[test]
+    fn sender_without_a_first_toast_respects_system_wide_blocks() {
+        for (reference, expected) in [
+            (
+                NotificationSetting::DisabledForUser,
+                NotificationAvailability::DisabledForUser,
+            ),
+            (
+                NotificationSetting::DisabledByGroupPolicy,
+                NotificationAvailability::DisabledByPolicy,
+            ),
+        ] {
+            assert_eq!(
+                availability_from_settings(setting_error(0x8007_0490), || Ok(reference)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn known_settings_and_service_failures_ignore_the_reference_sender() {
+        for (setting, expected) in [
+            (
+                Ok(NotificationSetting::DisabledForApplication),
+                NotificationAvailability::DisabledForApplication,
+            ),
+            (
+                setting_error(0x8007_06BA),
+                NotificationAvailability::Unavailable,
+            ),
+        ] {
+            assert_eq!(
+                availability_from_settings(setting, || panic!("reference should not be read")),
+                expected
+            );
+        }
     }
 }
